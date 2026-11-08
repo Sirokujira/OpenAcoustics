@@ -15,6 +15,11 @@
 #  (o) 障害物の材質 (acoustic.obstacles) : 吸音性の障害物の面の R = sqrt(1-alpha)
 #      ±3%、同じ位置の外壁と rir.wav がビット一致 (角度依存も)、キーなしは
 #      剛体のまま、acoustic.ga.obstacles は読まない、不正な番号は非零終了
+#  (p) 帯域内の周波数依存インピーダンス (opt-in) : 剛性型/質量型の端面の
+#      |R(f)| (バンド中心の DFT) が 125/500 Hz で sqrt(1-alpha_b)、250 Hz で
+#      1 次素子の閉形式 ±3%、metadata の k/m が閉形式 ±0.1%、false 指定・
+#      帯域内同値は従来とビット一致、実現不能・角度依存との併用は warning +
+#      従来とビット一致、障害物の面が外壁とビット一致
 #  (c) 直接音到達 : |p| ピークが t = t0 + r/c ± (sigma + 2/fs)
 #  (d) 剛壁のみ (alpha=0) でエネルギー保存 (1.4 s 窓 2 つの減衰 < 0.5 dB)
 #  (v) 非直方体の geometry : 13 種の shape のボクセル体積が解析値と ±5%、
@@ -376,6 +381,120 @@ elif grep -q "acoustic.obstacles: geometry = 9" "$WORK/tube_obs_bad/stderr.log";
 	say_ok "obstacle bad index exit" " (refused with the reason)"
 else
 	say_ng "obstacle bad index exit" " (no reason on stderr)"
+fi
+
+echo "--- (p) in-band frequency-dependent impedance (opt-in, |R(f)| +-3% / bit-identical)"
+# acoustic.frequency_dependent_impedance = true : 境界を受動 1 次素子
+# zeta(w) = r + k/(i w) (剛性型、alpha が高域ほど大) / r + i w m (質量型) にし、
+# 有効帯域内の最低・最高バンド (管では 125 / 500 Hz) で |R| = sqrt(1-alpha_b)
+# に厳密に合わせる。測定はバンド中心の DFT 振幅比 (窓と導出は tube_fd.ofd)。
+# 中間バンド (250 Hz) の期待値は下の awk が閉形式から r, k (m) を独立に解いて
+# 作る (ソルバーの C コードは使わない)。
+fd_R() {   # fd_R <case dir> : |R| at 125 / 250 / 500 Hz (窓 [0,34] / [34,90] ms)
+	dump "$1/rir.wav" | awk -v fs="$fs_tube" -v pi="$PI" '
+		{ t = NR / fs; if (t > 0.090) next;
+		  for (b = 0; b < 3; b++) { w = 2 * pi * 125 * 2^b * t;
+		    if (t < 0.034) { ir[b] += $1 * cos(w); ii[b] += $1 * sin(w) }
+		    else           { rr[b] += $1 * cos(w); ri[b] += $1 * sin(w) } } }
+		END { for (b = 0; b < 3; b++)
+		        printf "%s%.9e", (b ? " " : ""), sqrt((rr[b]^2 + ri[b]^2) / (ir[b]^2 + ii[b]^2)) }'
+}
+fd_model() {   # fd_model <alpha_125> <alpha_500> : 閉形式のフィット -> "|R(250)| r x2"
+	awk -v a1="$1" -v a2="$2" -v fs="$fs_tube" -v pi="$PI" '
+		function wt(f) { return 2 * fs * sin(pi * f / fs) / cos(pi * f / fs) }
+		BEGIN { A1 = 1 - a1; A2 = 1 - a2; c1 = (1 + A1)/(1 - A1); c2 = (1 + A2)/(1 - A2);
+		  w1 = wt(125); w2 = wt(500); wm = wt(250); q = (w2 / w1)^2;
+		  stiff = (A1 > A2); D = stiff ? q * c2 - c1 : q * c1 - c2;
+		  r = (D + sqrt(D * D - (q - 1)^2)) / (q - 1);
+		  x2 = sqrt(-r * r + 2 * r * c2 - 1);
+		  x = stiff ? -x2 * w2 / wm : x2 * wm / w2;
+		  R = sqrt(((r - 1)^2 + x * x) / ((r + 1)^2 + x * x));
+		  printf "%.9f %.9f %.9f", R, r, stiff ? x2 * w2 : x2 / w2 }'
+}
+run_case tube_fd tube_fd.ofd tube_fd.ofdx && {
+	res=$(fd_R "$WORK/tube_fd")
+	r125=${res%% *}; r500=${res##* }; r250=${res#* }; r250=${r250%% *}
+	mod=$(fd_model 0.2 0.6)
+	chk "fd stiffness |R| 125 Hz" "$r125" 0.894427191 0.03   # sqrt(0.8)
+	chk "fd stiffness |R| 250 Hz" "$r250" "${mod%% *}" 0.03  # 1 次素子のモデル値
+	chk "fd stiffness |R| 500 Hz" "$r500" 0.632455532 0.03   # sqrt(0.4)
+	# metadata の k (追加キー boundary_fd_impedance) が閉形式の解と一致
+	chk "fd stiffness k (metadata)" \
+	    "$(awk '/"model": "stiffness"/ {sub(/.*"k_per_s": /, ""); sub(/ }.*/, ""); print; exit}' \
+	       "$WORK/tube_fd/metadata.json")" "${mod##* }" 0.001
+}
+fd_variant() {   # fd_variant <case> <ofd> <ofdx の元> <sed 式> : .ofdx だけを変えて実行
+	rm -rf "$WORK/$1"; mkdir -p "$WORK/$1"
+	cp "$SRC/$2" "$WORK/$1/"
+	sed "$4" "$SRC/$3" > "$WORK/$1/${2%.ofd}.ofdx"
+	"$SOLVER" "$WORK/$1" > /dev/null 2> "$WORK/$1/stderr.log"
+}
+# 質量型 : alpha を逆順にした同じ管 (高域ほど反射) — 125 / 500 Hz の期待値も入れ替わる
+if fd_variant tube_fd_mass tube_fd.ofd tube_fd.ofdx \
+       's/\[0.2, 0.35, 0.6, 0.6, 0.6, 0.6\]/[0.6, 0.4, 0.2, 0.2, 0.2, 0.2]/'; then
+	res=$(fd_R "$WORK/tube_fd_mass")
+	r125=${res%% *}; r500=${res##* }; r250=${res#* }; r250=${r250%% *}
+	mod=$(fd_model 0.6 0.2)
+	chk "fd mass |R| 125 Hz" "$r125" 0.632455532 0.03   # sqrt(0.4)
+	chk "fd mass |R| 250 Hz" "$r250" "${mod%% *}" 0.03
+	chk "fd mass |R| 500 Hz" "$r500" 0.894427191 0.03   # sqrt(0.8)
+	chk "fd mass m (metadata)" \
+	    "$(awk '/"model": "mass"/ {sub(/.*"m_s": /, ""); sub(/,.*/, ""); print; exit}' \
+	       "$WORK/tube_fd_mass/metadata.json")" "${mod##* }" 0.001
+else
+	say_ng "fd mass" " (solver failed)"
+fi
+# opt-in : false 指定はキー省略 (従来の帯域内平均 1 値) とバイト一致
+fd_variant tube_fd_off tube_fd.ofd tube_fd.ofdx '/"frequency_dependent_impedance"/d' || :
+if fd_variant tube_fd_false tube_fd.ofd tube_fd.ofdx \
+       's/"frequency_dependent_impedance": true/"frequency_dependent_impedance": false/' &&
+   cmp -s "$WORK/tube_fd_off/rir.wav" "$WORK/tube_fd_false/rir.wav"; then
+	say_ok "fd opt-in" " (false 指定が既定とビット一致)"
+else
+	say_ng "fd opt-in"
+fi
+# 帯域内が同値 (tube_a03 は 125/250/500 Hz = 0.3) なら周波数非依存のまま (ビット一致)
+if fd_variant tube_fd_flat tube_a03.ofd tube_a03.ofdx \
+       's/"acoustic": {/"acoustic": { "frequency_dependent_impedance": true,/' &&
+   cmp -s "$WORK/tube_a03/rir.wav" "$WORK/tube_fd_flat/rir.wav"; then
+	say_ok "fd flat bands unchanged" " (tube_a03 とビット一致)"
+else
+	say_ng "fd flat bands unchanged"
+fi
+# 1 次素子で実現できない傾き (1 オクターブ半で 0.3 -> 0.9) は warning + 従来の平均に戻す
+fd_variant tube_fd_steep_off tube_fd.ofd tube_fd.ofdx \
+	'/"frequency_dependent_impedance"/d; s/\[0.2, 0.35, 0.6, 0.6, 0.6, 0.6\]/[0.3, 0.6, 0.9, 0.9, 0.9, 0.9]/' || :
+if fd_variant tube_fd_steep tube_fd.ofd tube_fd.ofdx \
+       's/\[0.2, 0.35, 0.6, 0.6, 0.6, 0.6\]/[0.3, 0.6, 0.9, 0.9, 0.9, 0.9]/' &&
+   grep -q "warning: wall 0: frequency-dependent impedance not realizable" \
+        "$WORK/tube_fd_steep/solver.log" &&
+   cmp -s "$WORK/tube_fd_steep_off/rir.wav" "$WORK/tube_fd_steep/rir.wav"; then
+	say_ok "fd unrealizable fallback" " (warning + 平均 1 値とビット一致)"
+else
+	say_ng "fd unrealizable fallback"
+fi
+# 角度依存吸音とは併用しない : warning + 角度依存だけのときとビット一致
+fd_variant tube_fd_ang_only tube_fd.ofd tube_fd.ofdx \
+	's/"frequency_dependent_impedance": true/"angle_dependent_absorption": true/' || :
+if fd_variant tube_fd_ang tube_fd.ofd tube_fd.ofdx \
+       's/"frequency_dependent_impedance": true,/"frequency_dependent_impedance": true, "angle_dependent_absorption": true,/' &&
+   grep -q "not combined with angle_dependent_absorption" "$WORK/tube_fd_ang/solver.log" &&
+   cmp -s "$WORK/tube_fd_ang_only/rir.wav" "$WORK/tube_fd_ang/rir.wav"; then
+	say_ok "fd + angle-dep refused" " (warning + 角度依存のみとビット一致)"
+else
+	say_ng "fd + angle-dep refused"
+fi
+# 障害物の面も同じ周波数依存の境界 (剛性型の状態 psi を含めて外壁と同じ式) :
+# tube_obstacle の障害物の面 = tube_a03 の右端の壁 -> rir.wav がビット一致
+# (alpha は帯域内平均 0.25 — 両ケースの計算時間が同じ 3 s に飽和する値)
+fd_sed='s/\[0.3, 0.3, 0.3, 0.4, 0.4, 0.5\]/[0.1, 0.25, 0.4, 0.4, 0.4, 0.4]/g; s/"acoustic": {/"acoustic": { "frequency_dependent_impedance": true,/'
+fd_variant tube_fd_wall tube_a03.ofd tube_a03.ofdx "$fd_sed" || :
+if tube_variant tube_fd_obs "$fd_sed" &&
+   grep -q "obstacle 1: frequency-dependent impedance (stiffness)" "$WORK/tube_fd_obs/solver.log" &&
+   cmp -s "$WORK/tube_fd_wall/rir.wav" "$WORK/tube_fd_obs/rir.wav"; then
+	say_ok "fd obstacle face == wall" " (剛性型の外壁とビット一致)"
+else
+	say_ng "fd obstacle face == wall"
 fi
 
 echo "--- (c) direct sound arrival t = t0 + r/c"

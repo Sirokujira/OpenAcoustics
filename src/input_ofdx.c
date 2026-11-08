@@ -576,7 +576,8 @@ static int parse_obstacles(ac_t *ac, js_t *j)
 }
 
 /* root.acoustic の中身 (読むのは absorption / receivers / multi_source /
- * feeds / angle_dependent_absorption / obstacles のみ、他は読み飛ばす) */
+ * feeds / angle_dependent_absorption / frequency_dependent_impedance /
+ * obstacles のみ、他は読み飛ばす) */
 static int walk_acoustic(ac_t *ac, js_t *j)
 {
 	char key[64];
@@ -610,6 +611,12 @@ static int walk_acoustic(ac_t *ac, js_t *j)
 			 * 違う壁で計算するとクロスオーバーの整合が壊れるため)。 */
 			if (jbool(j, &bv)) return 1;
 			ac->angle_dep = bv;
+		}
+		else if (!strcmp(key, "frequency_dependent_impedance")) {
+			/* 帯域内の周波数依存インピーダンス (FDTD だけ — 幾何音響は
+			 * もともとバンド別)。既定 false = 有効帯域内のバンド平均の 1 値。 */
+			if (jbool(j, &bv)) return 1;
+			ac->fd_imp = bv;
 		}
 		else if (!strcmp(key, "multi_source")) {
 			/* 複数音源の契約 (ADR-0010) : 既定 false = feed #1 のみ。

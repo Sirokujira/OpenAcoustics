@@ -55,6 +55,20 @@ typedef struct {
 	double g[8];       /* shape パラメータ (本家 sol/ingeometry.c と同一) */
 } ac_geom_t;
 
+/* 帯域内の周波数依存インピーダンス (.ofdx acoustic.frequency_dependent_impedance、
+ * opt-in)。規格化インピーダンス zeta(omega) = r + i omega m (質量型) または
+ * r + k/(i omega) (剛性型) を、有効帯域内の最低・最高バンドの中心で
+ * |R| = sqrt(1-alpha_b) に厳密に合わせる (導出は fdtd.c の fd_fit と
+ * data/sample/tube_fd.ofd)。model = 0 は周波数非依存 (従来の式そのもの)。 */
+typedef struct {
+	int    model;      /* 0 = 周波数非依存, 1 = 質量型, 2 = 剛性型 */
+	int    status;     /* 0 = 使わない (off/同値/1 バンド/剛体), 1 = フィット済み,
+	                    * 2 = 実現不能 (warning — 従来の平均に戻す), 3 = 角度依存と併用 */
+	double r;          /* 抵抗分 (規格化) */
+	double m;          /* 質量 [s] (Z の i omega rho c m 項) */
+	double k;          /* 剛性 [1/s] (Z の rho c k/(i omega) 項) */
+} ac_fdfit_t;
+
 /* 形状ごとのボクセル化結果 (setup で決定。solver.log と metadata.json に出す)。
  * 実際に剛体になった領域を数字で示す — 形状定義の誤り (軸の取り違え等) は
  * 体積・重心・外接範囲の解析値とのずれとして検証 (v) で見える。 */
@@ -66,6 +80,7 @@ typedef struct {
 	double alpha;      /* 実効吸音率 (外壁と同じく有効帯域内のバンド平均) */
 	double zeta;       /* 規格化インピーダンス Z/(rho c) (剛体は 0) */
 	long   nface;      /* インピーダンス更新する流体との界面の数 */
+	ac_fdfit_t fd;     /* 周波数依存インピーダンスのフィット (外壁と同じ規則) */
 } ac_gvox_t;
 
 /* 吸音性の障害物と流体の界面 1 枚 (外壁と同じ半陰的インピーダンス更新)。
@@ -75,6 +90,8 @@ typedef struct {
 	size_t vi;         /* 面の速度の添字 (axis の vx/vy/vz 内) */
 	size_t pi;         /* 流体側セルの p の添字 */
 	double A, B;       /* 境界係数 (外壁の wA / wB と同じ定義) */
+	double C;          /* 剛性型の状態の係数 (外壁の wC と同じ定義。0 = 状態なし) */
+	double psi;        /* 剛性型の状態 = 面の変位 int v dt (外壁の wpsi と同じ) */
 	int    axis;       /* 0 = x, 1 = y, 2 = z */
 	int    sgn;
 } ac_oface_t;
@@ -151,6 +168,12 @@ typedef struct {
 	 * 角度依存性を離散化から自動的に持つので、決めるのは zeta だけ。
 	 * 表の値を垂直入射として使う既定動作は斜入射で吸音が二重に効く。 */
 	int    angle_dep;
+	/* 帯域内の周波数依存インピーダンス (opt-in、既定 false = 従来どおり
+	 * 有効帯域内のバンド平均の 1 値)。.ofdx の
+	 * `acoustic.frequency_dependent_impedance`。幾何音響はもともとバンド別
+	 * なので読まない (FDTD だけのキー — acoustic 直下に置くのは .ofdx を
+	 * 共有するため)。ac_fdfit_t のコメント参照。 */
+	int    fd_imp;
 
 	/* 格子と時間 */
 	double dx;
@@ -187,6 +210,12 @@ typedef struct {
 	double wZ[AC_NWALL];      /* インピーダンス [Pa s/m] (剛壁は 0) */
 	double wzeta[AC_NWALL];   /* 規格化インピーダンス Z/(rho c) (剛壁は 0) */
 	double wA[AC_NWALL], wB[AC_NWALL];
+	/* 周波数依存インピーダンス (fd_imp)。剛性型の壁だけ wC != 0 で、面ごとの
+	 * 状態 wpsi (変位 int v dt、壁の面の並び) を持つ :
+	 *   v+ = wA v- -/+ wB p - wC psi,  psi += dt (v+ + v-)/2 */
+	ac_fdfit_t wfd[AC_NWALL];
+	double wC[AC_NWALL];
+	double *wpsi[AC_NWALL];
 
 	/* 場 (フラット配列。VLA 禁止 — OpenPEEC portability.md) */
 	double        *p;              /* nx*ny*nz (セル中心) */

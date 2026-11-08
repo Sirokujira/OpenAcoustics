@@ -328,19 +328,152 @@ static double ac_zeta_from_alpha(double alpha_stat)
 	return 0.5 * (lo + hi);
 }
 
+/* ── 帯域内の周波数依存インピーダンス (acoustic.frequency_dependent_impedance) ──
+ * 吸音表の alpha_b はバンドごとに違うのに、従来は有効帯域内の平均 1 値の
+ * 実インピーダンスにしていた。ここでは規格化インピーダンスを
+ *   質量型 zeta(w) = r + i w m      (alpha が周波数とともに下がる)
+ *   剛性型 zeta(w) = r + k / (i w)  (alpha が周波数とともに上がる)
+ * の受動 1 次素子にして、有効帯域内の最低バンド b1 と最高バンド b2 の
+ * 中心で |R|^2 = 1 - alpha_b (垂直入射。従来と同じ読み) に厳密に合わせる。
+ *
+ * 導出 : zeta = r + i x で |R|^2 = ((r-1)^2 + x^2)/((r+1)^2 + x^2) = A_b
+ *   (A_b = 1 - alpha_b) は x^2 = g_b(r) = -r^2 + 2 r c_b - 1、
+ *   c_b = (1 + A_b)/(1 - A_b)。剛性型は x_b = -k/w_b なので x_1^2 = q x_2^2
+ *   (q = (w_2/w_1)^2)、質量型は x_2^2 = q x_1^2。どちらも
+ *     (q-1) r^2 - 2 D r + (q-1) = 0,  D = q c_2 - c_1 (剛性) / q c_1 - c_2 (質量)
+ *   で、根の積が 1 (r と 1/r)。実根は D >= q - 1 のとき。r >= 1 の枝
+ *     r = (D + sqrt(D^2 - (q-1)^2)) / (q-1)
+ *   を取る — alpha_1 -> alpha_2 の極限で D = (q-1) c、r = c + sqrt(c^2-1) =
+ *   (1+s)/(1-s) (s = sqrt(1-alpha)) となり、従来の周波数非依存の式に連続に
+ *   つながる (もう一方の根 1/r は従来と別の枝)。x は x_2^2 = g_2(r) から
+ *   k = |x_2| w_2 / m = |x_2| / w_2。
+ * 離散化 : 境界更新は v の平均 (v+ + v-)/2 に対して抵抗を、差 (v+ - v-)/dt
+ *   に対して質量を、台形則の変位 psi = int v dt に対して剛性を掛けるので、
+ *   離散境界のインピーダンスは双一次変換の周波数 w~ = (2/dt) tan(w dt/2)
+ *   で厳密に r + i w~ m / r + k/(i w~) になる。w_b は事前ワープした w~_b を
+ *   使う (バンド中心で離散境界そのものが厳密に合う)。
+ * 実現不能 (D < q-1 : 1 オクターブで 1 次素子が作れる傾きを超える、
+ *   あるいはどちらかのバンドが alpha = 0) は warning を出して従来の
+ *   平均 1 値に戻す (status 2 — 合っていない壁を合っていると偽らない)。
+ *   角度依存吸音とは併用しない (status 3 — zeta をランダム入射から決める
+ *   規則と両立しないため、角度依存の周波数非依存の zeta のまま)。
+ *   両端のバンドが同値・帯域内が 1 バンド・剛体は status 0 (従来とビット一致)。 */
+static double fd_warp(const ac_t *ac, double f)
+{
+	return (2.0 / ac->dt) * tan(AC_PI * f * ac->dt);
+}
+
+static void fd_fit(const ac_t *ac, const double *bands, ac_fdfit_t *fit)
+{
+	double a1, a2, A1, A2, c1, c2, w1, w2, q, D, r, g2;
+	int stiff;
+	fit->model = 0; fit->status = 0;
+	fit->r = fit->m = fit->k = 0.0;
+	if (!ac->fd_imp || !bands || ac->alpha_nband < 2) return;
+	a1 = bands[0];
+	a2 = bands[ac->alpha_nband - 1];
+	if (a1 > 1.0) a1 = 1.0;
+	if (a2 > 1.0) a2 = 1.0;
+	if (a1 < 1e-6 && a2 < 1e-6) return;          /* 剛体 */
+	if (a1 == a2) return;                        /* 周波数非依存 (従来とビット一致) */
+	if (ac->angle_dep) { fit->status = 3; return; }
+	if (a1 < 1e-6 || a2 < 1e-6) { fit->status = 2; return; }
+	A1 = 1.0 - a1; A2 = 1.0 - a2;
+	c1 = (1.0 + A1) / (1.0 - A1);
+	c2 = (1.0 + A2) / (1.0 - A2);
+	w1 = fd_warp(ac, AC_BAND_F0);
+	w2 = fd_warp(ac, AC_BAND_F0 * pow(2.0, (double)(ac->alpha_nband - 1)));
+	q = (w2 / w1) * (w2 / w1);
+	stiff = (A1 > A2);                           /* 高域ほど吸音 -> 剛性型 */
+	D = stiff ? (q * c2 - c1) : (q * c1 - c2);
+	if (D < q - 1.0) { fit->status = 2; return; }
+	r = (D + sqrt(D * D - (q - 1.0) * (q - 1.0))) / (q - 1.0);
+	g2 = -r * r + 2.0 * r * c2 - 1.0;
+	if (g2 < 0.0) { fit->status = 2; return; }
+	fit->status = 1;
+	fit->model = stiff ? 2 : 1;
+	fit->r = r;
+	if (stiff) fit->k = sqrt(g2) * w2;
+	else       fit->m = sqrt(g2) / w2;
+}
+
+/* フィットした zeta(w) のバンド中心での吸音率 1 - |R|^2 (中間バンドの残差の報告用) */
+static double fd_alpha_at(const ac_t *ac, const ac_fdfit_t *fit, double f)
+{
+	double w = fd_warp(ac, f), r = fit->r;
+	double x = (fit->model == 1) ? fit->m * w : -fit->k / w;
+	return 1.0 - ((r - 1.0) * (r - 1.0) + x * x) / ((r + 1.0) * (r + 1.0) + x * x);
+}
+
 /* 実効吸音率 a から境界係数を作る (外壁と障害物の面で共通 — 同じ式で
  * なければ「吸音率 a の障害物の面 = 吸音率 a の外壁」が崩れる)。
+ * fit が周波数依存 (model != 0) なら抵抗 r に質量 (半セルの質量に足す) か
+ * 剛性 (台形則の状態 psi、係数 C) を加える :
+ *   ma' (v+ - v-) = -(Z_R/2)(v+ + v-) - kappa (psi + dt (v+ + v-)/4) -/+ p
+ *   (ma' = ma + rho c m / dt、kappa = rho c k) から
+ *   v+ = A v- -/+ B p - C psi、A = (ma' - Z_R/2 - kappa dt/4)/den、
+ *   B = 1/den、C = kappa/den、den = ma' + Z_R/2 + kappa dt/4。
  * 戻り値 1 = 剛 (更新しない — 厳密に無損失)。 */
-static int bnd_coeffs(const ac_t *ac, double a, double *Zo, double *A,
-                      double *B, double *zeta)
+/* フィットの結果を solver.log に出す (外壁・障害物で共通)。status 2/3 は
+ * warning — 周波数依存にできなかったことを明示する。 */
+static void fd_log(ac_t *ac, const char *what, int idx,
+                   const double *bands, const ac_fdfit_t *fit)
+{
+	const int nb = ac->alpha_nband;
+	const double f2 = AC_BAND_F0 * pow(2.0, (double)(nb - 1));
+	int b;
+	if (!ac->fd_imp) return;
+	if (fit->status == 2)
+		ac_log(ac, "warning: %s %d: frequency-dependent impedance not "
+		       "realizable for alpha(125 Hz) = %.4g -> alpha(%g Hz) = %.4g "
+		       "(a passive mass or stiffness with a resistance cannot change "
+		       "|R| that fast, or one band is rigid) — using the "
+		       "frequency-independent mean alpha", what, idx, bands[0], f2,
+		       bands[nb - 1]);
+	else if (fit->status == 3)
+		ac_log(ac, "warning: %s %d: frequency_dependent_impedance is not "
+		       "combined with angle_dependent_absorption — using the "
+		       "frequency-independent random-incidence zeta", what, idx);
+	else if (fit->status == 1) {
+		ac_log(ac, "%s %d: frequency-dependent impedance (%s) zeta = %.6g %s "
+		       "fitted exactly at 125 Hz and %g Hz", what, idx,
+		       (fit->model == 1) ? "mass" : "stiffness", fit->r,
+		       (fit->model == 1) ? "+ i w m" : "+ k/(i w)", f2);
+		ac_log(ac, "%s %d:   %s = %.6g %s", what, idx,
+		       (fit->model == 1) ? "m" : "k",
+		       (fit->model == 1) ? fit->m : fit->k,
+		       (fit->model == 1) ? "s" : "1/s");
+		for (b = 0; b < nb; b++)
+			ac_log(ac, "%s %d:   band %g Hz: alpha target %.4g, model %.4g%s",
+			       what, idx, AC_BAND_F0 * pow(2.0, (double)b), bands[b],
+			       fd_alpha_at(ac, fit, AC_BAND_F0 * pow(2.0, (double)b)),
+			       (b == 0 || b == nb - 1) ? " (fit)" : "");
+	}
+}
+
+static int bnd_coeffs(const ac_t *ac, double a, const ac_fdfit_t *fit,
+                      double *Zo, double *A, double *B, double *C, double *zeta)
 {
 	const double c = AC_C0, rho = AC_RHO0;
 	double Z, ma;
+	*C = 0.0;
 	if (a < 1e-6) {
 		*Zo = *A = *B = *zeta = 0.0;
 		return 1;
 	}
 	ma = rho * ac->dx / (2.0 * ac->dt);
+	if (fit && fit->model != 0) {
+		double kap = rho * c * fit->k, den;
+		ma += rho * c * fit->m / ac->dt;
+		Z = rho * c * fit->r;
+		*zeta = fit->r;
+		*Zo = Z;
+		den = ma + Z / 2.0 + kap * ac->dt / 4.0;
+		*A = (ma - Z / 2.0 - kap * ac->dt / 4.0) / den;
+		*B = 1.0 / den;
+		*C = kap / den;
+		return 0;
+	}
 	if (ac->angle_dep) {
 		double amax = ac_alpha_stat(ac_zeta_from_alpha(2.0));
 		*zeta = ac_zeta_from_alpha((a > amax) ? amax : a);
@@ -483,6 +616,7 @@ int ac_setup(ac_t *ac)
 		for (b = 0; b < ac->alpha_nband; b++)
 			sum += ac->obs_bands[(size_t)n * AC_NBAND_OFDX + b];
 		ac->gvox[n].alpha = sum / ac->alpha_nband;
+		fd_fit(ac, ac->obs_bands + (size_t)n * AC_NBAND_OFDX, &ac->gvox[n].fd);
 	}
 
 	/* ── 計算時間 : T = clamp(1.5·T_Sabine, 0.5, 3.0)
@@ -570,10 +704,23 @@ int ac_setup(ac_t *ac)
 				       amax);
 		}
 	}
+	if (ac->fd_imp)
+		ac_log(ac, "frequency-dependent impedance: per boundary, a passive "
+		       "resistance + mass (alpha falling with frequency) or "
+		       "+ stiffness (alpha rising) fitted to |R| = sqrt(1-alpha_b) at "
+		       "the lowest and highest in-band octave bands (%d band(s) "
+		       "in band)", ac->alpha_nband);
+	if (ac->fd_imp && ac->alpha_nband < 2)
+		ac_log(ac, "warning: frequency-dependent impedance needs >= 2 in-band "
+		       "octave bands but only 125 Hz is below fmax*sqrt(2) = %.4g Hz "
+		       "— every boundary stays frequency-independent (refine dx)",
+		       ac->fmax * AC_SQRT2);
 	for (w = 0; w < AC_NWALL; w++) {
 		/* 剛壁 (alpha = 0) は更新なし (v ≡ 0) — 厳密に無損失 */
-		ac->wrigid[w] = bnd_coeffs(ac, ac->alpha[w], &ac->wZ[w], &ac->wA[w],
-		                           &ac->wB[w], &ac->wzeta[w]);
+		fd_fit(ac, ac->alpha_bands[w], &ac->wfd[w]);
+		ac->wrigid[w] = bnd_coeffs(ac, ac->alpha[w], &ac->wfd[w], &ac->wZ[w],
+		                           &ac->wA[w], &ac->wB[w], &ac->wC[w],
+		                           &ac->wzeta[w]);
 		ac_log(ac, "wall %d (%s): alpha = %.4g (mean of %d band(s), "
 		       "<= %.4g Hz), zeta = %.4g -> %s", w,
 		       (w == AC_XM) ? "x-" : (w == AC_XP) ? "x+" :
@@ -581,6 +728,21 @@ int ac_setup(ac_t *ac)
 		       (w == AC_ZM) ? "z-" : "z+",
 		       ac->alpha[w], ac->alpha_nband, ac->alpha_band_hi,
 		       ac->wzeta[w], ac->wrigid[w] ? "rigid" : "impedance");
+		if (!ac->wrigid[w])
+			fd_log(ac, "wall", w, ac->alpha_bands[w], &ac->wfd[w]);
+	}
+
+	/* ── 剛性型の壁の状態 psi (面ごと。calloc = 0 で開始) ── */
+	for (w = 0; w < AC_NWALL; w++) {
+		size_t nf;
+		if (ac->wrigid[w] || ac->wC[w] == 0.0) continue;
+		nf = (w <= AC_XP) ? (size_t)ny * nz
+		   : (w <= AC_YP) ? (size_t)nx * nz : (size_t)nx * ny;
+		ac->wpsi[w] = (double *)calloc(nf, sizeof(double));
+		if (!ac->wpsi[w]) {
+			ac_err(ac, "out of memory (wall %d impedance state)", w);
+			return 1;
+		}
 	}
 
 	/* ── 配列確保 (calloc = 零初期化。決定性のため未初期化領域を作らない) ── */
@@ -740,7 +902,8 @@ int ac_setup(ac_t *ac)
 								o->vi = (ax == 0) ? ((size_t)k * ny + j) * (nx + 1) + i
 								      : (ax == 1) ? ((size_t)k * (ny + 1) + j) * nx + i
 								                  : ((size_t)k * ny + j) * nx + i;
-								bnd_coeffs(ac, ac->gvox[g].alpha, &Zd, &o->A, &o->B, &zd);
+								bnd_coeffs(ac, ac->gvox[g].alpha, &ac->gvox[g].fd,
+								           &Zd, &o->A, &o->B, &o->C, &zd);
 								ac->gvox[g].nface++;
 							}
 							m++;
@@ -763,13 +926,16 @@ int ac_setup(ac_t *ac)
 	}
 	for (n = 0; n < ac->ngeom; n++) {
 		ac_gvox_t *gv = &ac->gvox[n];
-		double Zd, Ad, Bd;
+		double Zd, Ad, Bd, Cd;
 		if (!ac->obs_has || !ac->obs_has[n]) continue;
-		bnd_coeffs(ac, gv->alpha, &Zd, &Ad, &Bd, &gv->zeta);
+		bnd_coeffs(ac, gv->alpha, &gv->fd, &Zd, &Ad, &Bd, &Cd, &gv->zeta);
 		ac_log(ac, "obstacle #%d (shape %d): alpha = %.4g (mean of %d band(s), "
 		       "<= %.4g Hz), zeta = %.4g -> %s, %ld fluid faces", n + 1,
 		       ac->geom[n].shape, gv->alpha, ac->alpha_nband, ac->alpha_band_hi,
 		       gv->zeta, (gv->alpha < 1e-6) ? "rigid" : "impedance", gv->nface);
+		if (gv->alpha >= 1e-6)
+			fd_log(ac, "obstacle", n + 1,
+			       ac->obs_bands + (size_t)n * AC_NBAND_OFDX, &gv->fd);
 	}
 
 	/* ── 使用する音源集合 (複数音源の契約 : ADR-0010) ──
@@ -864,6 +1030,7 @@ int ac_run(ac_t *ac)
 {
 	const int nx = ac->nx, ny = ac->ny, nz = ac->nz;
 	const double cv = ac->dt / (AC_RHO0 * ac->dx);          /* v 更新係数 */
+	const double hdt = 0.5 * ac->dt;                         /* 剛性型の境界の台形則 */
 	const double cp = AC_RHO0 * AC_C0 * AC_C0 * ac->dt / ac->dx; /* p 更新係数 */
 	double *p = ac->p, *vx = ac->vx, *vy = ac->vy, *vz = ac->vz;
 	const unsigned char *mvx = ac->mvx, *mvy = ac->mvy, *mvz = ac->mvz;
@@ -924,56 +1091,110 @@ int ac_run(ac_t *ac)
 		/* ── 外壁 (インピーダンス境界)。剛壁はスキップ (v ≡ 0) ── */
 		if (!ac->wrigid[AC_XM]) {
 			const double A = ac->wA[AC_XM], B = ac->wB[AC_XM];
+			const double C = ac->wC[AC_XM];
+			double *ps = ac->wpsi[AC_XM];
 			for (k = 0; k < nz; k++)
 				for (j = 0; j < ny; j++)
 					if (!solid[((size_t)k * ny + j) * nx]) {
 						double *v = vx + ((size_t)k * ny + j) * (nx + 1);
-						*v = A * (*v) - B * p[((size_t)k * ny + j) * nx];
+						if (ps) {   /* 剛性型 : v+ = A v- - B p - C psi、psi += dt (v+ + v-)/2 */
+							double *q = ps + (size_t)k * ny + j;
+							const double vo = *v;
+							*v = A * vo - B * p[((size_t)k * ny + j) * nx] - C * (*q);
+							*q += hdt * (*v + vo);
+						}
+						else
+							*v = A * (*v) - B * p[((size_t)k * ny + j) * nx];
 					}
 		}
 		if (!ac->wrigid[AC_XP]) {
 			const double A = ac->wA[AC_XP], B = ac->wB[AC_XP];
+			const double C = ac->wC[AC_XP];
+			double *ps = ac->wpsi[AC_XP];
 			for (k = 0; k < nz; k++)
 				for (j = 0; j < ny; j++)
 					if (!solid[((size_t)k * ny + j) * nx + nx - 1]) {
 						double *v = vx + ((size_t)k * ny + j) * (nx + 1) + nx;
-						*v = A * (*v) + B * p[((size_t)k * ny + j) * nx + nx - 1];
+						if (ps) {   /* 剛性型 : v+ = A v- + B p - C psi、psi += dt (v+ + v-)/2 */
+							double *q = ps + (size_t)k * ny + j;
+							const double vo = *v;
+							*v = A * vo + B * p[((size_t)k * ny + j) * nx + nx - 1] - C * (*q);
+							*q += hdt * (*v + vo);
+						}
+						else
+							*v = A * (*v) + B * p[((size_t)k * ny + j) * nx + nx - 1];
 					}
 		}
 		if (!ac->wrigid[AC_YM]) {
 			const double A = ac->wA[AC_YM], B = ac->wB[AC_YM];
+			const double C = ac->wC[AC_YM];
+			double *ps = ac->wpsi[AC_YM];
 			for (k = 0; k < nz; k++)
 				for (i = 0; i < nx; i++)
 					if (!solid[((size_t)k * ny) * nx + i]) {
 						double *v = vy + ((size_t)k * (ny + 1)) * nx + i;
-						*v = A * (*v) - B * p[((size_t)k * ny) * nx + i];
+						if (ps) {   /* 剛性型 : v+ = A v- - B p - C psi、psi += dt (v+ + v-)/2 */
+							double *q = ps + (size_t)k * nx + i;
+							const double vo = *v;
+							*v = A * vo - B * p[((size_t)k * ny) * nx + i] - C * (*q);
+							*q += hdt * (*v + vo);
+						}
+						else
+							*v = A * (*v) - B * p[((size_t)k * ny) * nx + i];
 					}
 		}
 		if (!ac->wrigid[AC_YP]) {
 			const double A = ac->wA[AC_YP], B = ac->wB[AC_YP];
+			const double C = ac->wC[AC_YP];
+			double *ps = ac->wpsi[AC_YP];
 			for (k = 0; k < nz; k++)
 				for (i = 0; i < nx; i++)
 					if (!solid[((size_t)k * ny + ny - 1) * nx + i]) {
 						double *v = vy + ((size_t)k * (ny + 1) + ny) * nx + i;
-						*v = A * (*v) + B * p[((size_t)k * ny + ny - 1) * nx + i];
+						if (ps) {   /* 剛性型 : v+ = A v- + B p - C psi、psi += dt (v+ + v-)/2 */
+							double *q = ps + (size_t)k * nx + i;
+							const double vo = *v;
+							*v = A * vo + B * p[((size_t)k * ny + ny - 1) * nx + i] - C * (*q);
+							*q += hdt * (*v + vo);
+						}
+						else
+							*v = A * (*v) + B * p[((size_t)k * ny + ny - 1) * nx + i];
 					}
 		}
 		if (!ac->wrigid[AC_ZM]) {
 			const double A = ac->wA[AC_ZM], B = ac->wB[AC_ZM];
+			const double C = ac->wC[AC_ZM];
+			double *ps = ac->wpsi[AC_ZM];
 			for (j = 0; j < ny; j++)
 				for (i = 0; i < nx; i++)
 					if (!solid[(size_t)j * nx + i]) {
 						double *v = vz + (size_t)j * nx + i;
-						*v = A * (*v) - B * p[(size_t)j * nx + i];
+						if (ps) {   /* 剛性型 : v+ = A v- - B p - C psi、psi += dt (v+ + v-)/2 */
+							double *q = ps + (size_t)j * nx + i;
+							const double vo = *v;
+							*v = A * vo - B * p[(size_t)j * nx + i] - C * (*q);
+							*q += hdt * (*v + vo);
+						}
+						else
+							*v = A * (*v) - B * p[(size_t)j * nx + i];
 					}
 		}
 		if (!ac->wrigid[AC_ZP]) {
 			const double A = ac->wA[AC_ZP], B = ac->wB[AC_ZP];
+			const double C = ac->wC[AC_ZP];
+			double *ps = ac->wpsi[AC_ZP];
 			for (j = 0; j < ny; j++)
 				for (i = 0; i < nx; i++)
 					if (!solid[((size_t)(nz - 1) * ny + j) * nx + i]) {
 						double *v = vz + ((size_t)nz * ny + j) * nx + i;
-						*v = A * (*v) + B * p[((size_t)(nz - 1) * ny + j) * nx + i];
+						if (ps) {   /* 剛性型 : v+ = A v- + B p - C psi、psi += dt (v+ + v-)/2 */
+							double *q = ps + (size_t)j * nx + i;
+							const double vo = *v;
+							*v = A * vo + B * p[((size_t)(nz - 1) * ny + j) * nx + i] - C * (*q);
+							*q += hdt * (*v + vo);
+						}
+						else
+							*v = A * (*v) + B * p[((size_t)(nz - 1) * ny + j) * nx + i];
 					}
 		}
 
@@ -981,9 +1202,17 @@ int ac_run(ac_t *ac)
 		{
 			long f;
 			for (f = 0; f < ac->noface; f++) {
-				const ac_oface_t *o = &ac->oface[f];
+				ac_oface_t *o = &ac->oface[f];
 				double *v = ((o->axis == 0) ? vx : (o->axis == 1) ? vy : vz) + o->vi;
-				if (o->sgn < 0)
+				if (o->C != 0.0) {   /* 剛性型 (外壁と同じ式・同じ順序) */
+					const double vo = *v;
+					if (o->sgn < 0)
+						*v = o->A * vo - o->B * p[o->pi] - o->C * o->psi;
+					else
+						*v = o->A * vo + o->B * p[o->pi] - o->C * o->psi;
+					o->psi += hdt * (*v + vo);
+				}
+				else if (o->sgn < 0)
 					*v = o->A * (*v) - o->B * p[o->pi];
 				else
 					*v = o->A * (*v) + o->B * p[o->pi];
@@ -1091,6 +1320,10 @@ void ac_free(ac_t *ac)
 	free(ac->obs_has); ac->obs_has = NULL;
 	free(ac->obs_bands); ac->obs_bands = NULL;
 	free(ac->oface); ac->oface = NULL;
+	{
+		int w;
+		for (w = 0; w < AC_NWALL; w++) { free(ac->wpsi[w]); ac->wpsi[w] = NULL; }
+	}
 	free(ac->feedpos); ac->feedpos = NULL;
 	free(ac->srccell); ac->srccell = NULL;
 	free(ac->srcgain); ac->srcgain = NULL;

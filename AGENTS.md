@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 210 判定 (FDTD 91 + 幾何音響 119)。1 本のスクリプトが
+# 検証 : 解析解との比較 223 判定 (FDTD 104 + 幾何音響 119)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**210 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**223 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -107,6 +107,20 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    (`acoustic.ga` 側の同名キーがあれば幾何音響ではそちらが優先)。
    番人は (i) — 垂直入射の R が Paris の逆解と ±3%、false 指定は既定と
    rir.wav がバイト一致、(I) の追加判定で GA も同じキーを読む。
+3d. **帯域内の周波数依存インピーダンスは opt-in で、FDTD だけ**: `.ofdx` の
+   `acoustic.frequency_dependent_impedance` (既定 false = 3b の平均 1 値)。
+   true では規格化インピーダンスを受動 1 次素子 ζ = r + k/(iω) (剛性型 —
+   α が高域ほど大) / r + iωm (質量型) にし、有効帯域内の最低・最高バンドの
+   中心で |R| = √(1−α_b) に厳密に合わせる (fdtd.c の `fd_fit`。根の積が 1 の
+   2 次式で、**r ≥ 1 の枝** — α が同値の極限で従来の (1+s)/(1−s) に連続)。
+   ω は双一次変換の事前ワープ ω~ = (2/dt)tan(ω dt/2) — 境界更新が抵抗を
+   v の平均、質量を差分、剛性を台形則の変位 ψ (面ごとの状態 `wpsi` /
+   `ac_oface_t.psi`) に掛けるので、離散境界がバンド中心で厳密に合う。
+   どれも受動 (無条件安定)。帯域内同値・1 バンド・剛体は従来とビット一致、
+   実現不能 (D < q−1) と角度依存との併用は warning + 従来の境界 (偽らない)。
+   障害物の面も同じ係数・同じ式・同じ演算順 (9 のビット一致を保つ)。
+   幾何音響はもともとバンド別なので読まない。番人は (p) — バンド中心の
+   DFT の |R(f)| ±3%、metadata の k/m ±0.1%、ビット一致 4 種。
 4. **決定性**: 乱数不使用。OpenMP 並列 (p 更新・v 更新のセルループ) は
    リダクションを持たず、スレッド数によらず**ビット単位で一致** (OpenPEEC と
    同じ原則)。リダクションを持つ並列化を足すと (e) が落ちる。その場合は

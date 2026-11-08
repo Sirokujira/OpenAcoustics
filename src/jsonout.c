@@ -32,6 +32,18 @@ static void jput_str(FILE *fp, const char *s)
 	fputc('"', fp);
 }
 
+
+/* 周波数依存インピーダンスのフィット 1 個を JSON オブジェクトで出す */
+static void fd_json(FILE *fp, const ac_fdfit_t *fd)
+{
+	fprintf(fp, "{ \"model\": \"%s\", \"status\": \"%s\", \"r\": %.10g, "
+	        "\"m_s\": %.10g, \"k_per_s\": %.10g }",
+	        (fd->model == 1) ? "mass" : (fd->model == 2) ? "stiffness" : "none",
+	        (fd->status == 1) ? "fitted" : (fd->status == 2) ? "unrealizable" :
+	        (fd->status == 3) ? "angle_dependent" : "off",
+	        fd->r, fd->m, fd->k);
+}
+
 int ac_write_metadata(ac_t *ac)
 {
 	char path[AC_PATH_MAX + 16];
@@ -139,6 +151,22 @@ int ac_write_metadata(ac_t *ac)
 	fprintf(fp, "  \"boundary_zeta\": [%.10g, %.10g, %.10g, %.10g, %.10g, %.10g],\n",
 	        ac->wzeta[AC_XM], ac->wzeta[AC_XP], ac->wzeta[AC_YM],
 	        ac->wzeta[AC_YP], ac->wzeta[AC_ZM], ac->wzeta[AC_ZP]);
+	/* 帯域内の周波数依存インピーダンス (opt-in) — 追加キーのみ。壁ごとの
+	 * フィット結果 zeta(w) = r + i w m (mass) / r + k/(i w) (stiffness)。
+	 * model "none" は周波数非依存 (boundary_zeta がそのまま境界)、status は
+	 * off / fitted / unrealizable (warning、平均に戻した) / angle_dependent。 */
+	fprintf(fp, "  \"frequency_dependent_impedance\": %s,\n",
+	        ac->fd_imp ? "true" : "false");
+	{
+		int w;
+		fprintf(fp, "  \"boundary_fd_impedance\": [\n");
+		for (w = 0; w < AC_NWALL; w++) {
+			fprintf(fp, "    ");
+			fd_json(fp, &ac->wfd[w]);
+			fprintf(fp, "%s\n", (w + 1 < AC_NWALL) ? "," : "");
+		}
+		fprintf(fp, "  ],\n");
+	}
 	fprintf(fp, "  \"t_sabine_s\": %.10g,\n", ac->tsab);   /* -1 = A=0 (無限大) */
 	fprintf(fp, "  \"rigid_geometries\": %d,\n", ac->ngeom);
 	/* 形状ごとのボクセル化結果 (追加キーのみ)。1 形状 = 1 行で、extent_m は
@@ -156,12 +184,16 @@ int ac_write_metadata(ac_t *ac)
 			        "\"centroid_m\": [%.10g, %.10g, %.10g], "
 			        "\"extent_m\": [%.10g, %.10g, %.10g, %.10g, %.10g, %.10g], "
 			        "\"boundary_alpha\": %.10g, \"boundary_zeta\": %.10g, "
-			        "\"impedance_faces\": %ld }%s\n",
+			        "\"impedance_faces\": %ld",
 			        ac->geom[n].shape, gv->ncell, gv->ncell * dv,
 			        gv->cen[0], gv->cen[1], gv->cen[2],
 			        gv->lo[0], gv->hi[0], gv->lo[1], gv->hi[1], gv->lo[2], gv->hi[2],
-			        gv->alpha, gv->zeta, gv->nface,
-			        (n + 1 < ac->ngeom) ? "," : "");
+			        gv->alpha, gv->zeta, gv->nface);
+			if (ac->fd_imp) {          /* 周波数依存のフィット (追加キー) */
+				fprintf(fp, ", \"fd_impedance\": ");
+				fd_json(fp, &gv->fd);
+			}
+			fprintf(fp, " }%s\n", (n + 1 < ac->ngeom) ? "," : "");
 		}
 		fprintf(fp, "  ],\n");
 	}
