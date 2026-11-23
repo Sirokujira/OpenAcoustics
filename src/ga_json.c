@@ -196,6 +196,11 @@ int ga_write_metadata(ga_t *g)
 	fprintf(fp, "  \"angle_dependent_absorption\": %s,\n",
 	        g->angle_dep ? "true" : "false");
 	fprintf(fp, "  \"reflecting_surfaces\": %d,\n", g->nsurf);
+	/* 1 次エッジ回折 (opt-in、追加キー) : 有効か・回折する稜線の数・
+	 * 室の壁の上にあって除いた稜線の数 (ga_diffr.c) */
+	fprintf(fp, "  \"diffraction\": %s,\n", g->diffraction ? "true" : "false");
+	fprintf(fp, "  \"diffraction_edges\": %d,\n", g->nedge);
+	fprintf(fp, "  \"diffraction_edges_on_walls\": %d,\n", g->nedge_wall);
 	/* 障害物の形状モデル (追加キー) : 全 shape を形状どおりに扱う
 	 * (ga_shape.c)。box = 軸平行の 6 面、polyhedron = 平面の凸多面体
 	 * (image_faces 枚が鏡像法の面集合に入る)、curved = 曲面 (鏡像法に

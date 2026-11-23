@@ -52,6 +52,10 @@
 #      既定は feed #1 のみ + warning (後方互換)、室外の音源は非零終了
 #  (K2) feed ごとのゲイン・遅延 (acoustic.feeds) : 直接音がそれぞれ
 #      gain_i/(4 pi r_i)・t = delay_i + r_i/c ±1%、範囲外は非零終了
+#  (O) 1 次エッジ回折 (acoustic.ga.diffraction、opt-in) : 直方体 (90 度) と
+#      三角柱 (60 度) の稜線の影の奥が Keller の GTD と ±2% (1/2/4 kHz)、
+#      影の境界をまたいで全音場が連続 (±2%)、相反性、遮蔽、壁に接した稜線の
+#      除外、false 指定 = 省略 (ビット一致)
 #  (L) バンド別の散乱係数 (scattering の配列指定) : s_b = 0 のバンドの DFT が
 #      閉形式 |A0 e^{-iwt0} + A1 e^{-iwt1}| と ±1% (そのバンドは鏡面が
 #      減らず拡散も混ざらない)、3 つの指定経路 (absorption 行 / 室既定 /
@@ -1865,6 +1869,93 @@ elif grep -q "inside rigid geometry #1 (shape 2)" "$WORK/ga_voxel_in/stderr.log"
 	say_ok "ga inside-point exit" " (refused, names geometry #1)"
 else
 	say_ng "ga inside-point exit" " (no reason on stderr)"
+fi
+
+echo "--- (O) first-order edge diffraction (acoustic.ga.diffraction, BTM vs GTD / continuity)"
+# 剛な楔の 1 次エッジ回折 (Biot–Tolstoy–Medwin の時間領域の厳密解)。期待値は
+# Keller の GTD の閉形式 (影の奥・高域) と、影の境界をまたぐ全音場の連続性
+# (楔の厳密解の性質) — 導出と許容は ga_diffr.ofd / ga_diffr_prism.ofd。
+gtd_mag() {   # gtd_mag <rS> <thS度> <rR> <thR度> <thw度> <f> : |p_d| (振幅規約 1/(4 pi r))
+	awk -v rS="$1" -v tS="$2" -v rR="$3" -v tR="$4" -v tw="$5" -v f="$6" -v pi="$PI" 'BEGIN {
+		d = pi / 180; n = tw / 180; k = 2 * pi * f / 343;
+		D = sin(pi / n) / (n * sqrt(2 * pi * k)) * (1 / (cos(pi / n) - cos((tR - tS) * d / n)) \
+		    + 1 / (cos(pi / n) - cos((tR + tS) * d / n)));
+		if (D < 0) D = -D;
+		printf "%.10e", D / (4 * pi * rS) * sqrt(rS / (rR * (rS + rR))) }'
+}
+ga_run ga_diffr ga_diffr.ofd ga_diffr.ofdx && {
+	d="$WORK/ga_diffr"
+	dump "$d/rir.wav" > "$d/deep.txt"
+	for f in 1000 2000 4000; do
+		chk "diffr box GTD ${f} Hz" "$(ga_mag "$d/deep.txt" $f)" \
+		    "$(gtd_mag 2 30 3 255 270 $f)" 0.02
+	done
+	dump "$d/rir_lit.wav" > "$d/lit.txt"
+	dump "$d/rir_shadow.wav" > "$d/shadow.txt"
+	for f in 500 4000; do
+		chk "diffr continuity ${f} Hz" "$(ga_mag "$d/shadow.txt" $f)" \
+		    "$(ga_mag "$d/lit.txt" $f)" 0.02
+	done
+	if grep -q '"diffraction": true' "$d/metadata.json" &&
+	   grep -q '"diffraction_edges": 12,' "$d/metadata.json" &&
+	   grep -q "first-order edge diffraction (Biot-Tolstoy-Medwin" "$d/solver.log"; then
+		say_ok "diffr metadata / log" " (12 edges)"
+	else
+		say_ng "diffr metadata / log"
+	fi
+}
+ga_run ga_diffr_prism ga_diffr_prism.ofd ga_diffr_prism.ofdx && {
+	d="$WORK/ga_diffr_prism"
+	dump "$d/rir.wav" > "$d/deep.txt"
+	for f in 1000 2000 4000; do
+		chk "diffr prism GTD ${f} Hz" "$(ga_mag "$d/deep.txt" $f)" \
+		    "$(gtd_mag 2 40 3 280 300 $f)" 0.02
+	done
+}
+dif_variant() {   # dif_variant <case> <ofd の sed 式> <ofdx の sed 式>
+	rm -rf "$WORK/$1"; mkdir -p "$WORK/$1"
+	sed "$2" "$SRC/ga_diffr.ofd" > "$WORK/$1/ga_diffr.ofd"
+	sed "$3" "$SRC/ga_diffr.ofdx" > "$WORK/$1/ga_diffr.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2> "$WORK/$1/stderr.log"
+}
+# opt-in : false 指定はキー省略 (従来 = 回折なし) とバイト一致し、影の受音点は無音
+dif_variant ga_dif_absent 's/x/x/' '/"diffraction"/d; s/"duration_s": 0.5,/"duration_s": 0.5/' || :
+if dif_variant ga_dif_false 's/x/x/' 's/"diffraction": true/"diffraction": false/' &&
+   cmp -s "$WORK/ga_dif_absent/rir_shadow.wav" "$WORK/ga_dif_false/rir_shadow.wav" &&
+   grep -q "warning: point #3 received no energy" "$WORK/ga_dif_false/solver.log"; then
+	say_ok "diffr opt-in" " (false = 省略 = 回折なし、ビット一致)"
+else
+	say_ng "diffr opt-in"
+fi
+# 相反性 : 音源と受音点 (deep) を入れ替えても回折の応答は同じ (BTM の被積分関数は
+# S と R について対称)
+if dif_variant ga_dif_recip \
+       's/^feed = z 21.000000000 18.267949192 20.000000000/feed = z 17.102222521 20.776457135 20.000000000/; s/^point = z 17.102222521 20.776457135 20.000000000 # deep/point = z 21.000000000 18.267949192 20.000000000 # deep/' \
+       's/x/x/'; then
+	dump "$WORK/ga_dif_recip/rir.wav" > "$WORK/ga_dif_recip/deep.txt"
+	awk 'NR == FNR { a[FNR] = $1; next } { d = $1 - a[FNR]; e += d * d; s += a[FNR] * a[FNR] }
+	     END { r = sqrt(e / s); printf "%-26s rel L2 = %.3g -> %s (<= 1e-6)\n", "diffr reciprocity", r, (r <= 1e-6) ? "OK" : "NG"; exit (r <= 1e-6) ? 0 : 1 }' \
+	    "$WORK/ga_diffr/deep.txt" "$WORK/ga_dif_recip/deep.txt" || status=1
+else
+	say_ng "diffr reciprocity" " (solver failed)"
+fi
+# 遮蔽 : 稜線 -> 受音点 (deep) の経路を別の障害物で塞ぐと回折は届かない
+# (行の追加は sed の置換の改行に頼らない — BSD sed は \n を解さない)
+if dif_variant ga_dif_block 's/^end$/geometry = 1 1 17.5 18.0 20.2 21.5 0.0 40.0\
+end/' 's/x/x/' &&
+   grep -q "point #1: edge diffraction from 0 (source, edge)" "$WORK/ga_dif_block/solver.log" &&
+   grep -q "warning: point #1 received no energy" "$WORK/ga_dif_block/solver.log"; then
+	say_ok "diffr occlusion" " (塞いだ経路は回折しない)"
+else
+	say_ng "diffr occlusion"
+fi
+# 室の壁 (床) に接した稜線 4 本は除く (流体側の楔が 90 度 — 回折は厳密に 0)
+if dif_variant ga_dif_floor 's/^geometry = 1 1 10.0 20.0 10.0 20.0 2.0 38.0$/geometry = 1 1 10.0 20.0 10.0 20.0 0.0 38.0/' 's/x/x/' &&
+   grep -q '"diffraction_edges": 8,' "$WORK/ga_dif_floor/metadata.json" &&
+   grep -q '"diffraction_edges_on_walls": 4,' "$WORK/ga_dif_floor/metadata.json"; then
+	say_ok "diffr wall edges skipped" " (床の上の 4 本)"
+else
+	say_ng "diffr wall edges skipped"
 fi
 
 echo "--- (F) ga determinism (bit-identical reruns and thread invariance)"

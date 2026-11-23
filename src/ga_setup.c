@@ -712,6 +712,16 @@ int ga_setup(ga_t *g)
 		return 1;
 	}
 
+	/* ── 1 次エッジ回折 (opt-in) : 稜線の抽出と広帯域の作業列 ── */
+	if (g->diffraction) {
+		g->dif = (double *)calloc((size_t)g->nsamples, sizeof(double));
+		if (!g->dif) {
+			ga_err(g, "out of memory (diffraction work array)");
+			return 1;
+		}
+		if (ga_diffr_prepare(g)) return 1;
+	}
+
 	{
 		double smean = 0.0;
 		int nonuni = 0;

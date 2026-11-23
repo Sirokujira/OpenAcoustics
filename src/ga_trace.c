@@ -124,6 +124,30 @@ static int any_obstacle_hits(const ga_t *g, const double p0[3], const double p1[
 	return 0;
 }
 
+/* 回折の可視性 : any_obstacle_hits と同じ判定で、障害物 skip を除く
+ * (稜線の点は自分の形状の表面にあるので、それ自身は遮蔽に数えない —
+ * 凸形状は楔の流体側からの経路を遮らない)。 */
+int ga_seg_blocked(const ga_t *g, const double p0[3], const double p1[3], int skip)
+{
+	int n;
+	for (n = 0; n < g->ngeom; n++) {
+		const ga_geom_t *o = &g->geom[n];
+		if (n == skip || !o->ok) continue;
+		if (o->kind == GA_SOLID_BOX) {
+			if (seg_hits_box(p0, p1, o->lo, o->hi)) return 1;
+		}
+		else {
+			double d[3], t, nrm[3];
+			int face;
+			d[0] = p1[0] - p0[0]; d[1] = p1[1] - p0[1]; d[2] = p1[2] - p0[2];
+			if (ga_solid_entry(o, p0, d, GA_SEG_EPS, 1.0 - GA_SEG_EPS,
+			                   &t, nrm, &face))
+				return 1;
+		}
+	}
+	return 0;
+}
+
 /* ── 反射面の基本演算 ───────────────────────────────────────────── */
 
 /* 面 s による鏡映 (軸平行なら 1 座標の反転、一般の平面は法線方向の反転) */

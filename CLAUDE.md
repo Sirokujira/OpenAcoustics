@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 223 判定 (FDTD 104 + 幾何音響 119)。1 本のスクリプトが
+# 検証 : 解析解との比較 236 判定 (FDTD 104 + 幾何音響 132)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**223 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**236 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -69,6 +69,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 | `src/ga_setup.c` | 室/反射面集合/境界 (Paris の逆解)/ISO 9613-1/Eyring/確保 |
 | `src/ga_trace.c` | 一般化鏡像法 (面集合・可視性判定) と光線追跡 (エコーグラム) |
 | `src/ga_shape.c` | 障害物の厳密形状 (全 13 shape の内外判定・直線との交差と法線・多面体の面) |
+| `src/ga_diffr.c` | 1 次エッジ回折 (opt-in): 稜線の抽出と Biot–Tolstoy–Medwin の積分 |
 | `src/ga_synth.c` | 分数遅延の反射配置、バンド重み、自前 radix-2 FFT、RIR 合成 |
 | `src/ga_json.c` | metadata.json / metrics.json |
 
@@ -254,6 +255,17 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    D_b と、無損失室の後期エネルギー比 = D² の球面平均 a² + (1−a)²/3)。
    負の D (背面ローブ) は極性反転として残す。バンドは 125 Hz〜4 kHz の
    6 値で、8 kHz は最後の値の外挿。
+14. **1 次エッジ回折は opt-in** (`acoustic.ga.diffraction`、既定 false =
+   回折なし — ビット一致)。剛な楔の Biot–Tolstoy–Medwin (時間領域の厳密解)
+   で、係数は **−ν/(16π²)** (原論文の −ν/(4π) は直接音を δ/r とする規約 —
+   本ソルバーの 1/(4πr) に合わせて 1/(4π) を掛けてある。変えると (O) の
+   GTD 判定が 4π ずれる)。積分は見かけの頂点から幾何級数で伸びる刻み
+   (影の境界の近くの鋭い山を解像する) で、1 刻みの経路時間の変化は時間刻みの
+   1/4 以下。各刻みは鏡像と同じ 3 次ラグランジュで置く。η と分母は桁落ち
+   しない形 (ga_diffr.c の btm_kernel)。室の壁に接した稜線は除く (90 度の
+   楔は回折 0)。自分の凸形状は楔の流体側からの経路を遮らないので、可視性は
+   他の障害物だけで判定する。番人は (O) — GTD の閉形式 (90 度・60 度の楔)、
+   影の境界をまたぐ全音場の連続性、相反性。
 
 ## 移植性の絶対規則 (OpenPEEC portability.md を踏襲 — MSVC で実際に踏んだもの)
 
@@ -300,7 +312,8 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 - 幾何音響の拡張は `.ofdx` の `acoustic.ga` に足す (未知キー無視を保つ)。
   FDTD 側は `acoustic.ga` を未知キーとして読み飛ばすので、1 つの `.ofdx` を
   両ソルバーで共有できる。**この性質を壊さないこと**。
-- 幾何音響で未対応のもの (非直方体の室・回折・1 次を超える音源の指向性) は
+- 幾何音響で未対応のもの (非直方体の室・2 次以上の回折と反射を含む回折・
+  1 次を超える音源の指向性) は
   ReadMe の「幾何音響の制約」に書いてある。音源ごとのゲイン・遅延・指向性は
   `.ofdx` の `acoustic.feeds[]` で対応済み (ADR-0010 Decision 7 / ADR-0014 —
   両ソルバー対称。キー名は GUI が `acoustic.sources` を音源一覧として
@@ -310,8 +323,10 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
   両ソルバーに同じ材質が効く) と幾何音響専用の `acoustic.ga.obstacles[]`
   (同じ geometry が両方にあれば幾何音響ではこちらが優先。FDTD は読まない)
   で対応済み (既定は剛体)。
-  実装したら制約表からも消すこと。逆に、原理的に無理なもの (回折、
-  Schroeder 周波数より下) を「対応した」と書かないこと。
+  1 次エッジ回折は `acoustic.ga.diffraction` (opt-in) で対応済み (不変条件 14)。
+  実装したら制約表からも消すこと。逆に、原理的に無理なもの (Schroeder
+  周波数より下) や、範囲外の回折 (2 次以上・反射を含む経路・曲面の縁) を
+  「対応した」と書かないこと。
 - 未実装を実装済みと偽らない: 対応できない入力 (複数 feed・非一様メッシュ・
   dx より細い剛体・体積 0 の形状) は solver.log に warning を明示する。
   幾何音響の曲面の反射が鏡像ではなくレイ (統計的) で運ばれることも

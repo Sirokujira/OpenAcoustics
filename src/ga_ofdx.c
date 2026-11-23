@@ -18,7 +18,8 @@
  *       .ofd の point 行に引き当てる (FDTD 側と同じ規則)。
  *
  *   ga = { image_order, rays, temperature_c, humidity_percent, pressure_kpa,
- *          air_absorption, receiver_radius_m, duration_s }
+ *          air_absorption, receiver_radius_m, duration_s, scattering,
+ *          angle_dependent_absorption, obstacles, diffraction }
  *       幾何音響ソルバー固有の設定。すべて省略可 (省略時は既定値)。
  */
 #include <stdio.h>
@@ -741,6 +742,11 @@ static int parse_ga(ga_t *g, js_t *j)
 				}
 				if (jexpect(j, ']')) return 1;
 			}
+		}
+		else if (!strcmp(key, "diffraction")) {
+			/* 1 次エッジ回折 (ga_diffr.c)。既定 false = 従来どおり回折なし */
+			if (jbool(j, &bv)) return 1;
+			g->diffraction = bv;
 		}
 		else if (!strcmp(key, "receiver_radius_m")) {
 			if (jnumber(j, &v)) return 1;

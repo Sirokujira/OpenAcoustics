@@ -164,6 +164,17 @@ typedef struct {
 	int    geom;             /* 障害物番号 (0 起点) / 室壁なら -1 */
 } ga_surf_t;
 
+/* 回折する稜線 1 本 (ga_diffr.c)。剛な楔 : 面 A の外向き法線 nA、稜線から
+ * 面 A の内側へ向かう面内の単位ベクトル tA、流体側の角 thw (= pi + 2 面の
+ * 外向き法線のなす角)、nu = pi/thw。角 theta は面 A (tA 方向) から nA の側へ
+ * 測り、流体は [0, thw]。 */
+typedef struct {
+	double p0[3], e[3], len;  /* 始点・単位方向・長さ */
+	double nA[3], tA[3];
+	double thw, nu;
+	int    geom;              /* 障害物番号 (0 起点) */
+} ga_edge_t;
+
 typedef struct {
 	char   name[GA_NAME_MAX];        /* .ofd point 行末の "# 名前" (空可) */
 	char   file[GA_NAME_MAX + 16];   /* 出力 WAV ファイル名 */
@@ -174,6 +185,7 @@ typedef struct {
 	int    nimage;                   /* 可視だった鏡像音源の数 */
 	int    nblocked;                 /* 遮蔽で棄却した鏡像音源の数 */
 	long   nhit;                     /* 検出球を通過したレイの数 */
+	int    ndiff;                    /* 回折が届いた (音源, 稜線) の組の数 */
 } ga_recv_t;
 
 /* ── コンテキスト (唯一の状態。main で 1 個確保) ────────────────── */
@@ -243,6 +255,13 @@ typedef struct {
 	double temp_c, humid, press_kpa;
 	int    air_on;
 	double duration_user;                /* > 0 なら計算時間を強制 */
+	/* 1 次エッジ回折 (.ofdx acoustic.ga.diffraction、opt-in — 既定 false =
+	 * 従来どおり回折なし)。稜線は setup で障害物から抽出する (ga_diffr.c)。 */
+	int        diffraction;
+	ga_edge_t *edge;
+	int        nedge;
+	int        nedge_wall;               /* 室の壁の上にあり除いた稜線の数 */
+	double    *dif;                      /* 広帯域の作業列 (nsamples、回折 1 本分) */
 	double rsphere_user;                 /* > 0 なら検出球半径を強制 */
 
 	/* 空気吸収 (ISO 9613-1) */
@@ -337,6 +356,14 @@ int    ga_solid_entry(const ga_geom_t *o, const double p[3], const double d[3],
 double ga_solid_distance(const ga_geom_t *o, double x, double y, double z);
 
 int ga_images(ga_t *g, int r, int si, double *band);
+/* 線分 p0 -> p1 が障害物 (skip 番目を除く) に遮られるか (回折の可視性用) */
+int ga_seg_blocked(const ga_t *g, const double p0[3], const double p1[3], int skip);
+
+/* ga_diffr.c : 1 次エッジ回折 (Biot–Tolstoy–Medwin、剛な楔)
+ *   ga_diffr_prepare : 障害物の稜線を抽出する (diffraction が off なら何もしない)
+ *   ga_diffraction   : 音源 si -> 受音点 r の回折を band[] へ置く */
+int ga_diffr_prepare(ga_t *g);
+int ga_diffraction(ga_t *g, int r, int si, double *band);
 int ga_rays(ga_t *g);
 
 /* ga_synth.c : バンド別インパルス列 + エコーグラム -> RIR
