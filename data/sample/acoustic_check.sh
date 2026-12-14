@@ -55,7 +55,8 @@
 #  (O) 1 次エッジ回折 (acoustic.ga.diffraction、opt-in) : 直方体 (90 度) と
 #      三角柱 (60 度) の稜線の影の奥が Keller の GTD と ±2% (1/2/4 kHz)、
 #      影の境界をまたいで全音場が連続 (±2%)、相反性、遮蔽、壁に接した稜線の
-#      除外、false 指定 = 省略 (ビット一致)
+#      除外、false 指定 = 省略 (ビット一致)、床での鏡面反射を含む回折が
+#      床で鏡映した全空間の計算と一致 (±0.5%)
 #  (L) バンド別の散乱係数 (scattering の配列指定) : s_b = 0 のバンドの DFT が
 #      閉形式 |A0 e^{-iwt0} + A1 e^{-iwt1}| と ±1% (そのバンドは鏡面が
 #      減らず拡散も混ざらない)、3 つの指定経路 (absorption 行 / 室既定 /
@@ -1956,6 +1957,78 @@ if dif_variant ga_dif_floor 's/^geometry = 1 1 10.0 20.0 10.0 20.0 2.0 38.0$/geo
 	say_ok "diffr wall edges skipped" " (床の上の 4 本)"
 else
 	say_ng "diffr wall edges skipped"
+fi
+
+# 反射を含む回折 : 剛な床の上の直方体 = 床で鏡映した全空間 (直方体 z -8..8 +
+# 音源と鏡像の 2 本)。前者は音源・受音点の鏡像の BTM (反射を含む回折)、後者は
+# 反射を含まない回折だけなので、一致が数え方・可視性・係数の番人になる
+# (導出は ga_diffr_floor.ofd)。
+ga_run ga_diffr_floor ga_diffr_floor.ofd ga_diffr_floor.ofdx &&
+ga_run ga_diffr_mirror ga_diffr_mirror.ofd ga_diffr_mirror.ofdx && {
+	dump "$WORK/ga_diffr_floor/rir.wav" > "$WORK/ga_diffr_floor/r.txt"
+	dump "$WORK/ga_diffr_mirror/rir.wav" > "$WORK/ga_diffr_mirror/r.txt"
+	for f in 250 1000 4000; do
+		chk "diffr via floor ${f} Hz" "$(ga_mag "$WORK/ga_diffr_floor/r.txt" $f)" \
+		    "$(ga_mag "$WORK/ga_diffr_mirror/r.txt" $f)" 0.005
+	done
+	if grep -q "edge diffraction from 4 (source, edge) pair(s) of 8 edge(s) (3 of them via a wall reflection)" \
+	        "$WORK/ga_diffr_floor/solver.log"; then
+		say_ok "diffr via floor paths" " (直接 1 + 床の反射を含む 3)"
+	else
+		say_ng "diffr via floor paths"
+	fi
+}
+# 反射係数 : 経路は床での反射 1 回ごとに R = sqrt(1 - alpha) が掛かる (音源側・
+# 受音点側・両方 = R, R, R^2) ので、受音波形は R の 2 次式 h0 + R a + R^2 b に
+# なる。R = 0 / 1 / 0.5 の 3 本から a, b を解き、R = 0.8 の波形を予測と比べる
+# (係数の落とし忘れ・2 乗の取り違えはここで外れる)。
+fl_run() {   # fl_run <case> <floor alpha>
+	rm -rf "$WORK/$1"; mkdir -p "$WORK/$1"
+	cp "$SRC/ga_diffr_floor.ofd" "$WORK/$1/"
+	sed "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [$2, $2, $2, $2, $2, $2]/" \
+	    "$SRC/ga_diffr_floor.ofdx" > "$WORK/$1/ga_diffr_floor.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2>&1 && dump "$WORK/$1/rir.wav" > "$WORK/$1/r.txt"
+}
+if fl_run ga_dfl_r0 1 && fl_run ga_dfl_r05 0.75 && fl_run ga_dfl_r08 0.36; then
+	paste "$WORK/ga_dfl_r0/r.txt" "$WORK/ga_diffr_floor/r.txt" "$WORK/ga_dfl_r05/r.txt" \
+	      "$WORK/ga_dfl_r08/r.txt" | awk '
+		{ h0 = $1; d1 = $2 - h0; d5 = $3 - h0;      # a + b = d1, a/2 + b/4 = d5
+		  b = 2 * d1 - 4 * d5; a = d1 - b;
+		  p = h0 + 0.8 * a + 0.64 * b; e += ($4 - p) ^ 2; s += $4 ^ 2 }
+		END { r = sqrt(e / s);
+		      printf "%-26s rel L2 = %.3g -> %s (<= 1e-4)\n", "diffr reflection factor", r, (r <= 1e-4) ? "OK" : "NG";
+		      exit (r <= 1e-4) ? 0 : 1 }' || status=1
+else
+	say_ng "diffr reflection factor" " (solver failed)"
+fi
+# 反射を含む経路の可視性は実の区間で判定する : 音源の真下 (床から 1.0〜1.1 m) に
+# 小さな板を浮かせると、音源 -> 床の反射点の区間だけが遮られる (音源 -> 稜線の
+# 直接の経路も、反射点 -> 稜線の区間も板の上下を通る。板自身の稜線は受音点から
+# 直方体の陰)。したがって床が吸音 (反射なし) なら板の有無で rir.wav はバイト
+# 一致し、床が剛なら音源側で反射する経路が欠けて波形が変わる。展開した直線
+# (鏡像 -> 稜線) だけで可視性を判定すると、剛な床でも板の有無で変わらない。
+fl_plate() {   # fl_plate <case> <floor alpha> <plate 0/1>
+	rm -rf "$WORK/$1"; mkdir -p "$WORK/$1"
+	if [ "$3" = 1 ]; then
+		sed 's/^end$/geometry = 1 1 20.7 21.3 17.968 18.568 2.0 2.1\
+end/' "$SRC/ga_diffr_floor.ofd" > "$WORK/$1/ga_diffr_floor.ofd"
+	else
+		cp "$SRC/ga_diffr_floor.ofd" "$WORK/$1/"
+	fi
+	sed "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [$2, $2, $2, $2, $2, $2]/" \
+	    "$SRC/ga_diffr_floor.ofdx" > "$WORK/$1/ga_diffr_floor.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2>&1
+}
+if fl_plate ga_dpl_open 0 1 && fl_plate ga_dpl_abs0 1 0 && fl_plate ga_dpl_abs1 1 1 &&
+   cmp -s "$WORK/ga_dpl_abs0/rir.wav" "$WORK/ga_dpl_abs1/rir.wav"; then
+	dump "$WORK/ga_dpl_open/rir.wav" > "$WORK/ga_dpl_open/r.txt"
+	paste "$WORK/ga_diffr_floor/r.txt" "$WORK/ga_dpl_open/r.txt" | awk '
+		{ d = $1 - $2; e += d * d; s += $1 * $1 }
+		END { r = sqrt(e / s);
+		      printf "%-26s rel L2 = %.3g -> %s (> 1e-2; 吸音床ではバイト一致)\n", "diffr reflected-leg occl.", r, (r > 1e-2) ? "OK" : "NG";
+		      exit (r > 1e-2) ? 0 : 1 }' || status=1
+else
+	say_ng "diffr reflected-leg occl." " (吸音床で板の有無が一致しない / solver failed)"
 fi
 
 echo "--- (F) ga determinism (bit-identical reruns and thread invariance)"

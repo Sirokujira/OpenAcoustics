@@ -207,6 +207,12 @@ static double surf_refl(const ga_t *g, const ga_surf_t *s, int band, double ct)
 	return (zc - 1.0) / (zc + 1.0);
 }
 
+/* 回折 (ga_diffr.c) が室の壁での鏡面反射に使う — 鏡像法と同じ反射係数 */
+double ga_surf_refl(const ga_t *g, const ga_surf_t *s, int band, double ct)
+{
+	return surf_refl(g, s, band, ct);
+}
+
 /* ── 鏡像法 ─────────────────────────────────────────────────────── */
 
 typedef struct {
