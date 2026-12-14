@@ -79,6 +79,8 @@ void ga_free(ga_t *g)
 	free(g->feedpos); g->feedpos = NULL;
 	free(g->srcgain); g->srcgain = NULL;
 	free(g->srcdelay); g->srcdelay = NULL;
+	free(g->srcdir); g->srcdir = NULL;
+	free(g->srcaim); g->srcaim = NULL;
 	free(g->recv); g->recv = NULL;
 	free(g->echo); g->echo = NULL;
 	free(g->rir);  g->rir  = NULL;
@@ -90,6 +92,8 @@ void ga_free(ga_t *g)
 	free(g->twr);  g->twr  = NULL;
 	free(g->twi);  g->twi  = NULL;
 	free(g->brev); g->brev = NULL;
+	free(g->edge); g->edge = NULL;
+	free(g->dif);  g->dif  = NULL;
 }
 
 static int join_path(char *out, size_t cap, const char *dir, const char *name)

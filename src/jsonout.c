@@ -32,6 +32,18 @@ static void jput_str(FILE *fp, const char *s)
 	fputc('"', fp);
 }
 
+
+/* 周波数依存インピーダンスのフィット 1 個を JSON オブジェクトで出す */
+static void fd_json(FILE *fp, const ac_fdfit_t *fd)
+{
+	fprintf(fp, "{ \"model\": \"%s\", \"status\": \"%s\", \"r\": %.10g, "
+	        "\"m_s\": %.10g, \"k_per_s\": %.10g }",
+	        (fd->model == 1) ? "mass" : (fd->model == 2) ? "stiffness" : "none",
+	        (fd->status == 1) ? "fitted" : (fd->status == 2) ? "unrealizable" :
+	        (fd->status == 3) ? "angle_dependent" : "off",
+	        fd->r, fd->m, fd->k);
+}
+
 int ac_write_metadata(ac_t *ac)
 {
 	char path[AC_PATH_MAX + 16];
@@ -81,14 +93,21 @@ int ac_write_metadata(ac_t *ac)
 	 * gain / delay_s (Decision 7) はキー追加のみ (既定 1 / 0)。 */
 	fprintf(fp, "  \"multi_source\": %s,\n", ac->multi_source ? "true" : "false");
 	fprintf(fp, "  \"sources\": [\n");
-	for (r = 0; r < ac->nsrc; r++)
+	/* directivity_a / aim (ADR-0014) も追加キー : 実際に使った実効 a
+	 * (D = a + (1-a) cos、無指向 = 1) と正規化した向き (無指向は [0, 0, 0]) */
+	for (r = 0; r < ac->nsrc; r++) {
+		const double a = ac->srca ? ac->srca[r] : 1.0;
+		const double *u = (ac->srca && a < 1.0) ? ac->srcaim + 3 * r : NULL;
 		fprintf(fp, "    { \"pos_m\": [%.10g, %.10g, %.10g], "
-		        "\"gain\": %.10g, \"delay_s\": %.10g }%s\n",
+		        "\"gain\": %.10g, \"delay_s\": %.10g, \"directivity_a\": %.10g, "
+		        "\"aim\": [%.10g, %.10g, %.10g] }%s\n",
 		        ac->x0 + (ac->srccell[3 * r + 0] + 0.5) * ac->dx,
 		        ac->y0 + (ac->srccell[3 * r + 1] + 0.5) * ac->dx,
 		        ac->z0 + (ac->srccell[3 * r + 2] + 0.5) * ac->dx,
-		        ac->srcgain[r], ac->srcdelay[r],
+		        ac->srcgain[r], ac->srcdelay[r], a,
+		        u ? u[0] : 0.0, u ? u[1] : 0.0, u ? u[2] : 0.0,
 		        (r + 1 < ac->nsrc) ? "," : "");
+	}
 	fprintf(fp, "  ],\n");
 	fprintf(fp, "  \"receivers\": [\n");
 	for (r = 0; r < ac->nrecv; r++) {
@@ -132,8 +151,52 @@ int ac_write_metadata(ac_t *ac)
 	fprintf(fp, "  \"boundary_zeta\": [%.10g, %.10g, %.10g, %.10g, %.10g, %.10g],\n",
 	        ac->wzeta[AC_XM], ac->wzeta[AC_XP], ac->wzeta[AC_YM],
 	        ac->wzeta[AC_YP], ac->wzeta[AC_ZM], ac->wzeta[AC_ZP]);
+	/* 帯域内の周波数依存インピーダンス (opt-in) — 追加キーのみ。壁ごとの
+	 * フィット結果 zeta(w) = r + i w m (mass) / r + k/(i w) (stiffness)。
+	 * model "none" は周波数非依存 (boundary_zeta がそのまま境界)、status は
+	 * off / fitted / unrealizable (warning、平均に戻した) / angle_dependent。 */
+	fprintf(fp, "  \"frequency_dependent_impedance\": %s,\n",
+	        ac->fd_imp ? "true" : "false");
+	{
+		int w;
+		fprintf(fp, "  \"boundary_fd_impedance\": [\n");
+		for (w = 0; w < AC_NWALL; w++) {
+			fprintf(fp, "    ");
+			fd_json(fp, &ac->wfd[w]);
+			fprintf(fp, "%s\n", (w + 1 < AC_NWALL) ? "," : "");
+		}
+		fprintf(fp, "  ],\n");
+	}
 	fprintf(fp, "  \"t_sabine_s\": %.10g,\n", ac->tsab);   /* -1 = A=0 (無限大) */
 	fprintf(fp, "  \"rigid_geometries\": %d,\n", ac->ngeom);
+	/* 形状ごとのボクセル化結果 (追加キーのみ)。1 形状 = 1 行で、extent_m は
+	 * .ofd の直方体と同じ並び [x1, x2, y1, y2, z1, z2] (セル面) — 実際に
+	 * 剛体になった領域を GUI/利用者が確かめられるように出す。 */
+	{
+		int n;
+		fprintf(fp, "  \"geometry_voxels\": [\n");
+		for (n = 0; n < ac->ngeom; n++) {
+			const ac_gvox_t *gv = &ac->gvox[n];
+			double dv = ac->dx * ac->dx * ac->dx;
+			/* boundary_* は表面の境界 (.ofdx acoustic.obstacles[]。指定なし =
+			 * 剛体 = alpha 0 / zeta 0 / 界面 0)。 */
+			fprintf(fp, "    { \"shape\": %d, \"cells\": %ld, \"volume_m3\": %.10g, "
+			        "\"centroid_m\": [%.10g, %.10g, %.10g], "
+			        "\"extent_m\": [%.10g, %.10g, %.10g, %.10g, %.10g, %.10g], "
+			        "\"boundary_alpha\": %.10g, \"boundary_zeta\": %.10g, "
+			        "\"impedance_faces\": %ld",
+			        ac->geom[n].shape, gv->ncell, gv->ncell * dv,
+			        gv->cen[0], gv->cen[1], gv->cen[2],
+			        gv->lo[0], gv->hi[0], gv->lo[1], gv->hi[1], gv->lo[2], gv->hi[2],
+			        gv->alpha, gv->zeta, gv->nface);
+			if (ac->fd_imp) {          /* 周波数依存のフィット (追加キー) */
+				fprintf(fp, ", \"fd_impedance\": ");
+				fd_json(fp, &gv->fd);
+			}
+			fprintf(fp, " }%s\n", (n + 1 < ac->ngeom) ? "," : "");
+		}
+		fprintf(fp, "  ],\n");
+	}
 	fprintf(fp, "  \"ofdx_sidecar\": %s\n", ac->have_ofdx ? "true" : "false");
 	fprintf(fp, "}\n");
 	return (fclose(fp) == 0) ? 0 : 1;

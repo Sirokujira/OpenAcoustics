@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "1.0",
+  "acoustic": {
+    "frequency_dependent_impedance": true,
+    "absorption": [
+      { "enabled": true, "role": 3, "name": "tube ends (alpha rising: stiffness type)", "area": 0.0025, "alpha": [0.2, 0.35, 0.6, 0.6, 0.6, 0.6], "air_a": 0.0 },
+      { "enabled": true, "role": 1, "name": "Ceiling",  "area": 1.5, "alpha": [0, 0, 0, 0, 0, 0], "air_a": 0.0 },
+      { "enabled": true, "role": 2, "name": "SideWall", "area": 1.5, "alpha": [0, 0, 0, 0, 0, 0], "air_a": 0.0 },
+      { "enabled": true, "role": 4, "name": "Floor",    "area": 1.5, "alpha": [0, 0, 0, 0, 0, 0], "air_a": 0.0 }
+    ]
+  }
+}
