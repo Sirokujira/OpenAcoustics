@@ -58,7 +58,8 @@
 #      除外、false 指定 = 省略 (ビット一致)、床での鏡面反射を含む回折が
 #      床で鏡映した全空間の計算と一致 (±0.5%)。2 次回折 (diffraction_order = 2) :
 #      GTD の 2 重回折 ±4%、影の境界の連続性、床に立てた衝立 = 鏡映した全空間、
-#      衝立の上端と同じ高さの音源・受音点、面の上に立つ壁の遮蔽、床を突き抜けた衝立
+#      障害物の面での反射を含む
+#      経路 = 床の計算 / 鏡像音源、衝立の上端と同じ高さの音源・受音点、面の上に立つ壁の遮蔽、床を突き抜けた衝立
 #  (L) バンド別の散乱係数 (scattering の配列指定) : s_b = 0 のバンドの DFT が
 #      閉形式 |A0 e^{-iwt0} + A1 e^{-iwt1}| と ±1% (そのバンドは鏡面が
 #      減らず拡散も混ざらない)、3 つの指定経路 (absorption 行 / 室既定 /
@@ -1986,7 +1987,7 @@ ga_run ga_diffr_mirror ga_diffr_mirror.ofd ga_diffr_mirror.ofdx && {
 		chk "diffr via floor ${f} Hz" "$(ga_mag "$WORK/ga_diffr_floor/r.txt" $f)" \
 		    "$(ga_mag "$WORK/ga_diffr_mirror/r.txt" $f)" 0.005
 	done
-	if grep -q "edge diffraction from 4 (source, edge) pair(s) of 8 edge(s) (3 of them via a wall reflection)" \
+	if grep -q "edge diffraction from 4 (source, edge) pair(s) of 8 edge(s) (3 of them via a specular reflection)" \
 	        "$WORK/ga_diffr_floor/solver.log"; then
 		say_ok "diffr via floor paths" " (直接 1 + 床の反射を含む 3)"
 	else
@@ -2019,10 +2020,10 @@ fi
 # 反射を含む経路の可視性は実の区間で判定する : 音源の真下 (床から 1.0〜1.1 m) に
 # 小さな板を浮かせると、音源 -> 床の反射点の区間だけが遮られる (音源 -> 稜線の
 # 直接の経路も、反射点 -> 稜線の区間も板の上下を通る。板自身の稜線は受音点から
-# 直方体の陰)。したがって床が吸音 (反射なし) なら板の有無で rir.wav はバイト
-# 一致し、床が剛なら音源側で反射する経路が欠けて波形が変わる。展開した直線
+# 直方体の陰。板の面は吸音にして、板で反射する経路を除く)。したがって床が吸音
+# (反射なし) なら板の有無で rir.wav はバイト一致し、床が剛なら音源側で反射する経路が欠けて波形が変わる。展開した直線
 # (鏡像 -> 稜線) だけで可視性を判定すると、剛な床でも板の有無で変わらない。
-fl_plate() {   # fl_plate <case> <floor alpha> <plate 0/1>
+fl_plate() {   # fl_plate <case> <floor alpha> <plate 0/1> <追加の sed 式>
 	rm -rf "$WORK/$1"; mkdir -p "$WORK/$1"
 	if [ "$3" = 1 ]; then
 		sed 's/^end$/geometry = 1 1 20.7 21.3 17.968 18.568 2.0 2.1\
@@ -2030,11 +2031,12 @@ end/' "$SRC/ga_diffr_floor.ofd" > "$WORK/$1/ga_diffr_floor.ofd"
 	else
 		cp "$SRC/ga_diffr_floor.ofd" "$WORK/$1/"
 	fi
-	sed "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [$2, $2, $2, $2, $2, $2]/" \
+	sed "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [$2, $2, $2, $2, $2, $2]/$4" \
 	    "$SRC/ga_diffr_floor.ofdx" > "$WORK/$1/ga_diffr_floor.ofdx"
 	"$GA_SOLVER" "$WORK/$1" > /dev/null 2>&1
 }
-if fl_plate ga_dpl_open 0 1 && fl_plate ga_dpl_abs0 1 0 && fl_plate ga_dpl_abs1 1 1 &&
+pl_abs='; s/"acoustic": {/"acoustic": { "obstacles": [ { "geometry": 2, "alpha": [1, 1, 1, 1, 1, 1] } ],/'
+if fl_plate ga_dpl_open 0 1 "$pl_abs" && fl_plate ga_dpl_abs0 1 0 '' && fl_plate ga_dpl_abs1 1 1 "$pl_abs" &&
    cmp -s "$WORK/ga_dpl_abs0/rir.wav" "$WORK/ga_dpl_abs1/rir.wav"; then
 	dump "$WORK/ga_dpl_open/rir.wav" > "$WORK/ga_dpl_open/r.txt"
 	paste "$WORK/ga_diffr_floor/r.txt" "$WORK/ga_dpl_open/r.txt" | awk '
@@ -2189,6 +2191,59 @@ if f2_run ga_d2r0 1 && f2_run ga_d2r4 0.84 && f2_run ga_d2r7 0.51 && f2_run ga_d
 		      exit (r <= 1e-4) ? 0 : 1 }' || status=1
 else
 	say_ng "diffr2 reflection factor" " (solver failed)"
+fi
+
+# 障害物の面での反射を含む回折 : 室の床を 1 m 下げ、厚さ 1 m の板 (geometry #2、
+# 室いっぱい) を敷いて上面を元の床の高さに合わせると、板の上は元の床と同じ境界
+# なので、床の計算 (壁での反射) と同じ波形になる。1 次は床の alpha = 0.36、2 次
+# (稜線の間での反射を含む) は 0.19 の計算と比べる
+slab_vs() {   # slab_vs <label> <case> <元のケース> <次数の反射係数の alpha> <床の計算の波形>
+	mkdir -p "$WORK/$2"
+	sed 's/^zmesh = 1.0 20 21.0/zmesh = 0.0 21 21.0/; s/^end$/geometry = 1 1 0.0 40.0 0.0 40.0 0.0 1.0\
+end/' "$SRC/$3.ofd" > "$WORK/$2/$3.ofd"
+	sed "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [1, 1, 1, 1, 1, 1]/; s/\"acoustic\": {/\"acoustic\": { \"obstacles\": [ { \"geometry\": 2, \"alpha\": [$4, $4, $4, $4, $4, $4] } ],/" \
+	    "$SRC/$3.ofdx" > "$WORK/$2/$3.ofdx"
+	if "$GA_SOLVER" "$WORK/$2" > /dev/null 2>&1; then
+		dump "$WORK/$2/rir.wav" > "$WORK/$2/r.txt"
+		rel_l2 "$1" "$5" "$WORK/$2/r.txt" 1e-6
+	else
+		say_ng "$1" " (solver failed)"
+	fi
+}
+rel_l2() {   # rel_l2 <label> <基準の波形> <比べる波形> <許容>
+	paste "$2" "$3" | awk -v lb="$1" -v tol="$4" '
+		{ d = $1 - $2; e += d * d; s += $1 * $1 }
+		END { r = (s > 0) ? sqrt(e / s) : 1; ok = (s > 0 && r <= tol);
+		      printf "%-26s rel L2 = %.3g -> %s (<= %g)\n", lb, r, ok ? "OK" : "NG", tol;
+		      exit ok ? 0 : 1 }' || status=1
+}
+slab_vs "diffr via a slab" ga_dsl_1 ga_diffr_floor 0.36 "$WORK/ga_dfl_r08/r.txt"
+slab_vs "diffr2 via a slab" ga_dsl_2 ga_diffr2_floor 0.19 "$WORK/ga_d2r9/r.txt"
+# 有限の斜めの面 : 反射板の alpha = 0 と 1 の差 = 鏡像音源が稜線の見える区間だけを
+# 照らす計算 (指向性つき — 導出は ga_diffr_face.ofd)
+face_run() {   # face_run <case> <ofd の sed 式> <ofdx の sed 式>
+	mkdir -p "$WORK/$1"
+	sed "$2" "$SRC/ga_diffr_face.ofd" > "$WORK/$1/ga_diffr_face.ofd"
+	sed "$3" "$SRC/ga_diffr_face.ofdx" > "$WORK/$1/ga_diffr_face.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2>&1 && dump "$WORK/$1/rir.wav" > "$WORK/$1/r.txt"
+}
+face_abs='s/"geometry": 2, "alpha": \[0, 0, 0, 0, 0, 0\]/"geometry": 2, "alpha": [1, 1, 1, 1, 1, 1]/'
+if ga_run ga_diffr_face_img ga_diffr_face_img.ofd ga_diffr_face_img.ofdx &&
+   face_run ga_dface 's/x/x/' 's/x/x/' && face_run ga_dface_abs 's/x/x/' "$face_abs"; then
+	dump "$WORK/ga_diffr_face_img/rir.wav" > "$WORK/ga_diffr_face_img/r.txt"
+	paste "$WORK/ga_dface/r.txt" "$WORK/ga_dface_abs/r.txt" | awk '{ printf "%.10e\n", $1 - $2 }' \
+	    > "$WORK/ga_dface/d.txt"
+	rel_l2 "diffr via oblique face" "$WORK/ga_diffr_face_img/r.txt" "$WORK/ga_dface/d.txt" 0.01
+else
+	say_ng "diffr via oblique face" " (solver failed)"
+fi
+# 相反性 : 音源と受音点を入れ替えると、反射は稜線の後 (受音点側) に移る
+if face_run ga_dface_o 's/x/x/' '/"directivity"/d' &&
+   face_run ga_dface_r 's/^feed = .*/feed = z 17.1 20.78 20.3 1.0 0.0 50.0/; s/^point = .*/point = z 21.0 17.5 20.0 # deep/' \
+            '/"directivity"/d'; then
+	rel_l2 "diffr face reciprocity" "$WORK/ga_dface_o/r.txt" "$WORK/ga_dface_r/r.txt" 1e-6
+else
+	say_ng "diffr face reciprocity" " (solver failed)"
 fi
 
 echo "--- (F) ga determinism (bit-identical reruns and thread invariance)"

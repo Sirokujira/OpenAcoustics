@@ -207,10 +207,29 @@ static double surf_refl(const ga_t *g, const ga_surf_t *s, int band, double ct)
 	return (zc - 1.0) / (zc + 1.0);
 }
 
-/* 回折 (ga_diffr.c) が室の壁での鏡面反射に使う — 鏡像法と同じ反射係数 */
+/* 回折 (ga_diffr.c) が鏡面反射に使う — 鏡像法と同じ反射係数 */
 double ga_surf_refl(const ga_t *g, const ga_surf_t *s, int band, double ct)
 {
 	return surf_refl(g, s, band, ct);
+}
+
+/* 回折 (ga_diffr.c) が使う面の演算 */
+void ga_surf_mirror(const ga_surf_t *s, const double p[3], double q[3])
+{
+	surf_mirror(s, p, q);
+}
+
+double ga_surf_front(const ga_surf_t *s, const double p[3])
+{
+	return surf_front(s, p);
+}
+
+int ga_surf_contains(const ga_surf_t *s, const double X[3])
+{
+	int u, w;
+	if (s->axis < 0) return surf_poly_contains(s, X);
+	u = (s->axis + 1) % 3; w = (s->axis + 2) % 3;
+	return X[u] >= s->lo[0] && X[u] <= s->hi[0] && X[w] >= s->lo[1] && X[w] <= s->hi[1];
 }
 
 /* ── 鏡像法 ─────────────────────────────────────────────────────── */

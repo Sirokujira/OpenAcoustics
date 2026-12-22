@@ -187,7 +187,7 @@ typedef struct {
 	long   nhit;                     /* 検出球を通過したレイの数 */
 	int    ndiff;                    /* 回折が届いた (音源, 稜線, 反射の並び) の組の数 */
 	int    ndiff2;                   /* 2 次回折が届いた (音源, 稜線の対, 反射) の組の数 */
-	int    ndiff_refl;               /* そのうち室の壁での鏡面反射を含むもの */
+	int    ndiff_refl;               /* ndiff のうち鏡面反射を含むもの */
 } ga_recv_t;
 
 /* ── コンテキスト (唯一の状態。main で 1 個確保) ────────────────── */
@@ -363,11 +363,16 @@ int ga_images(ga_t *g, int r, int si, double *band);
 int ga_seg_blocked(const ga_t *g, const double p0[3], const double p1[3], int skip);
 /* 面 s のバンド b の鏡面反射係数 (角度依存吸音なら cos ct の局所反応 R) */
 double ga_surf_refl(const ga_t *g, const ga_surf_t *s, int band, double ct);
+/* 平らな面 s の演算 (回折用) : 点の鏡映 / 音場側から測った符号付き距離 /
+ * 平面上の点 X が面の範囲 (辺を含む) にあるか */
+void   ga_surf_mirror(const ga_surf_t *s, const double p[3], double q[3]);
+double ga_surf_front(const ga_surf_t *s, const double p[3]);
+int    ga_surf_contains(const ga_surf_t *s, const double X[3]);
 
 /* ga_diffr.c : 1 次エッジ回折 (Biot–Tolstoy–Medwin、剛な楔)
  *   ga_diffr_prepare : 障害物の稜線を抽出する (diffraction が off なら何もしない)
- *   ga_diffraction   : 音源 si -> 受音点 r の回折 (稜線の前後に室の壁での
- *                      鏡面反射を各 0〜1 回含む経路も) を band[] へ置く */
+ *   ga_diffraction   : 音源 si -> 受音点 r の回折 (稜線の前後に室の壁か
+ *                      別の障害物の平らな面での鏡面反射を各 0〜1 回含む経路も) を band[] へ置く */
 int ga_diffr_prepare(ga_t *g);
 int ga_diffraction(ga_t *g, int r, int si, double *band);
 int ga_rays(ga_t *g);

@@ -252,7 +252,7 @@ int ga_synth(ga_t *g)
 			}
 			if (g->diffraction)
 				ga_log(g, "point #%d: edge diffraction from %d (source, edge) "
-				       "pair(s) of %d edge(s) (%d of them via a wall reflection)",
+				       "pair(s) of %d edge(s) (%d of them via a specular reflection)",
 				       r + 1, g->recv[r].ndiff, g->nedge, g->recv[r].ndiff_refl);
 			if (g->diffraction && g->diffraction_order >= 2)
 				ga_log(g, "point #%d: second-order diffraction from %d (source, "
