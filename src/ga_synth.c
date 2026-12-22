@@ -195,12 +195,17 @@ int ga_synth(ga_t *g)
 			       g->nsrc, (g->nsrc > 1) ? "s" : "");
 			g->recv[r].ndiff = 0;
 			g->recv[r].ndiff_refl = 0;
+			g->recv[r].ndiff2 = 0;
 			for (sidx = 0; sidx < g->nsrc; sidx++)
 				if (ga_diffraction(g, r, sidx, g->band) != 0) return 1;
 			if (g->diffraction)
 				ga_log(g, "point #%d: edge diffraction from %d (source, edge) "
 				       "pair(s) of %d edge(s) (%d of them via a wall reflection)",
 				       r + 1, g->recv[r].ndiff, g->nedge, g->recv[r].ndiff_refl);
+			if (g->diffraction && g->diffraction_order >= 2)
+				ga_log(g, "point #%d: second-order diffraction from %d (source, "
+				       "edge pair, reflection) path families", r + 1,
+				       g->recv[r].ndiff2);
 		}
 		synth_tail(g, r, g->band);
 

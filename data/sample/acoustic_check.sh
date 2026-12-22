@@ -56,7 +56,8 @@
 #      三角柱 (60 度) の稜線の影の奥が Keller の GTD と ±2% (1/2/4 kHz)、
 #      影の境界をまたいで全音場が連続 (±2%)、相反性、遮蔽、壁に接した稜線の
 #      除外、false 指定 = 省略 (ビット一致)、床での鏡面反射を含む回折が
-#      床で鏡映した全空間の計算と一致 (±0.5%)
+#      床で鏡映した全空間の計算と一致 (±0.5%)。2 次回折 (diffraction_order = 2) :
+#      GTD の 2 重回折 ±4%、影の境界の連続性、床に立てた衝立 = 鏡映した全空間
 #  (L) バンド別の散乱係数 (scattering の配列指定) : s_b = 0 のバンドの DFT が
 #      閉形式 |A0 e^{-iwt0} + A1 e^{-iwt1}| と ±1% (そのバンドは鏡面が
 #      減らず拡散も混ざらない)、3 つの指定経路 (absorption 行 / 室既定 /
@@ -2029,6 +2030,107 @@ if fl_plate ga_dpl_open 0 1 && fl_plate ga_dpl_abs0 1 0 && fl_plate ga_dpl_abs1 
 		      exit (r > 1e-2) ? 0 : 1 }' || status=1
 else
 	say_ng "diffr reflected-leg occl." " (吸音床で板の有無が一致しない / solver failed)"
+fi
+
+# 2 次回折 (diffraction_order = 2) : 厚さ 1 m の衝立の真裏には 2 次回折だけが
+# 届く。GTD の 2 重回折の閉形式と、1 次回折の波が 2 本目の稜線の影の境界で
+# 途切れる跳びを打ち消すこと (連続性) を見る (導出は ga_diffr2.ofd)。
+gtd2_mag() {   # gtd2_mag <f> : |D(240,0) D(0,230)| / 2 / (4 pi sqrt(r1 w r3 (r1+w+r3)))
+	awk -v f="$1" -v pi="$PI" '
+		function D(a, b,   n, q) { n = 1.5; q = pi / 180;
+		  return sin(pi / n) / (n * sqrt(4 * pi * pi * f / 343)) * (1 / (cos(pi / n) - cos((b - a) * q / n)) + 1 / (cos(pi / n) - cos((b + a) * q / n))) }
+		BEGIN { v = D(240, 0) * D(0, 230) / 2 / (4 * pi * sqrt(2 * 1 * 3 * 6));
+		        printf "%.10e", (v < 0) ? -v : v }'
+}
+d2_run() {   # d2_run <case> <元のケース> <ofd の sed 式> <ofdx の sed 式>
+	mkdir -p "$WORK/$1"
+	sed "$3" "$SRC/$2.ofd" > "$WORK/$1/$2.ofd"
+	sed "$4" "$SRC/$2.ofdx" > "$WORK/$1/$2.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2> "$WORK/$1/stderr.log"
+}
+ga_run ga_diffr2 ga_diffr2.ofd ga_diffr2.ofdx && {
+	d="$WORK/ga_diffr2"
+	dump "$d/rir.wav" | awk 'NR <= 1900' > "$d/deep.txt"
+	for f in 2000 4000 8000; do
+		chk "diffr2 GTD ${f} Hz" "$(ga_mag "$d/deep.txt" $f)" "$(gtd2_mag $f)" 0.04
+	done
+	dump "$d/rir_upper.wav" > "$d/upper.txt"
+	dump "$d/rir_lower.wav" > "$d/lower.txt"
+	for f in 500 4000; do
+		chk "diffr2 continuity ${f} Hz" "$(ga_mag "$d/lower.txt" $f)" \
+		    "$(ga_mag "$d/upper.txt" $f)" 0.02
+	done
+}
+# 相反性 : 音源と lower を入れ替える (5 mm 隣の upper は音源に近すぎるので外す)。すれすれの端が音源側に来るので、影の境界の
+# 山を積分の内側で解像する処理がどちらの向きにも効いていないと合わない
+if d2_run ga_d2_recip ga_diffr2 \
+       's/^feed = .*/feed = z 16.000001142 19.997382006 21.000000000 1.0 0.0 50.0/; /# upper/d; s/^point = .* # lower/point = z 21.000000000 18.267949192 20.000000000 # lower/' \
+       's/x/x/'; then
+	dump "$WORK/ga_d2_recip/rir_lower.wav" > "$WORK/ga_d2_recip/r.txt"
+	chk "diffr2 reciprocity 4000 Hz" "$(ga_mag "$WORK/ga_d2_recip/r.txt" 4000)" \
+	    "$(ga_mag "$WORK/ga_diffr2/lower.txt" 4000)" 0.01
+else
+	say_ng "diffr2 reciprocity" " (solver failed)"
+fi
+# 音源・受音点とも上面すれすれ (音源 +0.1 度、受音点 +-0.2 度) : 直接音・1 次・2 次が
+# 同時に切り替わる。音源側の影の境界の山も解像できていないと連続にならない
+if d2_run ga_d2_graze ga_diffr2 \
+       's/^feed = .*/feed = z 21.999996954 20.003490657 20.0 1.0 0.0 50.0/; s/^point = .* # upper/point = z 16.000018277 20.010471955 20.0 # upper/; s/^point = .* # lower/point = z 16.000018277 19.989528045 20.0 # lower/' \
+       's/x/x/'; then
+	d="$WORK/ga_d2_graze"
+	dump "$d/rir_upper.wav" > "$d/upper.txt"
+	dump "$d/rir_lower.wav" > "$d/lower.txt"
+	for f in 500 4000; do
+		chk "diffr2 grazing ${f} Hz" "$(ga_mag "$d/lower.txt" $f)" \
+		    "$(ga_mag "$d/upper.txt" $f)" 0.05
+	done
+else
+	say_ng "diffr2 grazing" " (solver failed)"
+fi
+# 既定 (キー省略) は 1 次まで : 1 の明示とバイト一致し、真裏は無音。範囲外は非零終了
+if d2_run ga_d2_absent ga_diffr2 's/x/x/' '/"diffraction_order"/d; s/"diffraction": true,/"diffraction": true/' &&
+   d2_run ga_d2_one ga_diffr2 's/x/x/' 's/"diffraction_order": 2/"diffraction_order": 1/' &&
+   cmp -s "$WORK/ga_d2_absent/rir_upper.wav" "$WORK/ga_d2_one/rir_upper.wav" &&
+   grep -q "warning: point #1 received no energy" "$WORK/ga_d2_absent/solver.log"; then
+	say_ok "diffr2 opt-in" " (省略 = 1、真裏は無音)"
+else
+	say_ng "diffr2 opt-in"
+fi
+if d2_run ga_d2_bad ga_diffr2 's/x/x/' 's/"diffraction_order": 2/"diffraction_order": 3/'; then
+	say_ng "diffr2 bad order exit" " (should fail)"
+elif grep -q "diffraction_order = 3 is out of range" "$WORK/ga_d2_bad/stderr.log"; then
+	say_ok "diffr2 bad order exit" " (refused with the reason)"
+else
+	say_ng "diffr2 bad order exit" " (no reason on stderr)"
+fi
+# 床に立てた衝立 = 床で鏡映した全空間 (稜線の間での反射を含む)
+ga_run ga_diffr2_floor ga_diffr2_floor.ofd ga_diffr2_floor.ofdx &&
+ga_run ga_diffr2_mirror ga_diffr2_mirror.ofd ga_diffr2_mirror.ofdx && {
+	dump "$WORK/ga_diffr2_floor/rir.wav" > "$WORK/ga_diffr2_floor/r.txt"
+	dump "$WORK/ga_diffr2_mirror/rir.wav" > "$WORK/ga_diffr2_mirror/r.txt"
+	for f in 500 1000 4000; do
+		chk "diffr2 via floor ${f} Hz" "$(ga_mag "$WORK/ga_diffr2_floor/r.txt" $f)" \
+		    "$(ga_mag "$WORK/ga_diffr2_mirror/r.txt" $f)" 0.01
+	done
+}
+# 反射係数 : 1 本の経路の床での反射は稜線の前・間・後の 0〜3 回なので、波形は
+# R の 3 次式。R = 0 / 0.4 / 0.7 / 1 の 4 本を通る 3 次式で R = 0.9 を予測する
+f2_run() {   # f2_run <case> <floor alpha>
+	d2_run "$1" ga_diffr2_floor 's/x/x/' \
+	    "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [$2, $2, $2, $2, $2, $2]/" &&
+	dump "$WORK/$1/rir.wav" > "$WORK/$1/r.txt"
+}
+if f2_run ga_d2r0 1 && f2_run ga_d2r4 0.84 && f2_run ga_d2r7 0.51 && f2_run ga_d2r9 0.19; then
+	paste "$WORK/ga_d2r0/r.txt" "$WORK/ga_d2r4/r.txt" "$WORK/ga_d2r7/r.txt" \
+	      "$WORK/ga_diffr2_floor/r.txt" "$WORK/ga_d2r9/r.txt" | awk '
+		function L(i,   j, v) { v = 1; for (j = 1; j <= 4; j++) if (j != i) v *= (0.9 - x[j]) / (x[i] - x[j]); return v }
+		BEGIN { x[1] = 0; x[2] = 0.4; x[3] = 0.7; x[4] = 1; for (i = 1; i <= 4; i++) w[i] = L(i) }
+		{ p = w[1] * $1 + w[2] * $2 + w[3] * $3 + w[4] * $4; e += ($5 - p) ^ 2; s += $5 ^ 2 }
+		END { r = sqrt(e / s);
+		      printf "%-26s rel L2 = %.3g -> %s (<= 1e-4)\n", "diffr2 reflection factor", r, (r <= 1e-4) ? "OK" : "NG";
+		      exit (r <= 1e-4) ? 0 : 1 }' || status=1
+else
+	say_ng "diffr2 reflection factor" " (solver failed)"
 fi
 
 echo "--- (F) ga determinism (bit-identical reruns and thread invariance)"

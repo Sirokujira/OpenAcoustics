@@ -150,6 +150,7 @@ int main(int argc, char **argv)
 		ga.wall_scatter[w][0] = -1.0; /* [0] < 0 = acoustic.ga.scattering を使う */
 	}
 	ga.order    = GA_ORDER_DEFAULT;
+	ga.diffraction_order = 1;
 	ga.nrays    = GA_RAYS_DEFAULT;
 	for (b = 0; b < GA_NBAND; b++)
 		ga.scatter[b] = GA_SCATTER_DEFAULT;

@@ -186,6 +186,7 @@ typedef struct {
 	int    nblocked;                 /* 遮蔽で棄却した鏡像音源の数 */
 	long   nhit;                     /* 検出球を通過したレイの数 */
 	int    ndiff;                    /* 回折が届いた (音源, 稜線, 反射の並び) の組の数 */
+	int    ndiff2;                   /* 2 次回折が届いた (音源, 稜線の対, 反射) の組の数 */
 	int    ndiff_refl;               /* そのうち室の壁での鏡面反射を含むもの */
 } ga_recv_t;
 
@@ -259,6 +260,7 @@ typedef struct {
 	/* 1 次エッジ回折 (.ofdx acoustic.ga.diffraction、opt-in — 既定 false =
 	 * 従来どおり回折なし)。稜線は setup で障害物から抽出する (ga_diffr.c)。 */
 	int        diffraction;
+	int        diffraction_order;        /* 1 (既定) / 2 = 稜線 -> 稜線も (acoustic.ga.diffraction_order) */
 	ga_edge_t *edge;
 	int        nedge;
 	int        nedge_wall;               /* 室の壁の上にあり除いた稜線の数 */
