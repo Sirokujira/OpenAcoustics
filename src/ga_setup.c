@@ -119,6 +119,7 @@ static int geom_containing(const ga_t *g, double x, double y, double z)
 	return -1;
 }
 
+/* 名前 → ファイル名に使える形 (FDTD 側 fdtd.c と同じ規則) */
 static void safe_name(const char *name, char *out, size_t cap)
 {
 	size_t i;

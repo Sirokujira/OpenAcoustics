@@ -366,7 +366,7 @@ static double fd_warp(const ac_t *ac, double f)
 static void fd_fit(const ac_t *ac, const double *bands, ac_fdfit_t *fit)
 {
 	double a1, a2, A1, A2, c1, c2, w1, w2, q, D, r, g2;
-	int stiff;
+	int stiff, b;
 	fit->model = 0; fit->status = 0;
 	fit->r = fit->m = fit->k = 0.0;
 	if (!ac->fd_imp || !bands || ac->alpha_nband < 2) return;
@@ -375,7 +375,12 @@ static void fd_fit(const ac_t *ac, const double *bands, ac_fdfit_t *fit)
 	if (a1 > 1.0) a1 = 1.0;
 	if (a2 > 1.0) a2 = 1.0;
 	if (a1 < 1e-6 && a2 < 1e-6) return;          /* 剛体 */
-	if (a1 == a2) return;                        /* 周波数非依存 (従来とビット一致) */
+	if (a1 == a2) {                              /* 周波数非依存 (従来とビット一致) */
+		/* 中間だけ違う (帯域の途中に山・谷がある共鳴型) は 1 次素子で表せない */
+		for (b = 1; b < ac->alpha_nband - 1; b++)
+			if (bands[b] != bands[0]) fit->status = ac->angle_dep ? 3 : 2;
+		return;
+	}
 	if (ac->angle_dep) { fit->status = 3; return; }
 	if (a1 < 1e-6 || a2 < 1e-6) { fit->status = 2; return; }
 	A1 = 1.0 - a1; A2 = 1.0 - a2;
@@ -405,15 +410,6 @@ static double fd_alpha_at(const ac_t *ac, const ac_fdfit_t *fit, double f)
 	return 1.0 - ((r - 1.0) * (r - 1.0) + x * x) / ((r + 1.0) * (r + 1.0) + x * x);
 }
 
-/* 実効吸音率 a から境界係数を作る (外壁と障害物の面で共通 — 同じ式で
- * なければ「吸音率 a の障害物の面 = 吸音率 a の外壁」が崩れる)。
- * fit が周波数依存 (model != 0) なら抵抗 r に質量 (半セルの質量に足す) か
- * 剛性 (台形則の状態 psi、係数 C) を加える :
- *   ma' (v+ - v-) = -(Z_R/2)(v+ + v-) - kappa (psi + dt (v+ + v-)/4) -/+ p
- *   (ma' = ma + rho c m / dt、kappa = rho c k) から
- *   v+ = A v- -/+ B p - C psi、A = (ma' - Z_R/2 - kappa dt/4)/den、
- *   B = 1/den、C = kappa/den、den = ma' + Z_R/2 + kappa dt/4。
- * 戻り値 1 = 剛 (更新しない — 厳密に無損失)。 */
 /* フィットの結果を solver.log に出す (外壁・障害物で共通)。status 2/3 は
  * warning — 周波数依存にできなかったことを明示する。 */
 static void fd_log(ac_t *ac, const char *what, int idx,
@@ -427,7 +423,8 @@ static void fd_log(ac_t *ac, const char *what, int idx,
 		ac_log(ac, "warning: %s %d: frequency-dependent impedance not "
 		       "realizable for alpha(125 Hz) = %.4g -> alpha(%g Hz) = %.4g "
 		       "(a passive mass or stiffness with a resistance cannot change "
-		       "|R| that fast, or one band is rigid) — using the "
+		       "|R| that fast or follow a peak between equal end bands, or "
+		       "one band is rigid) — using the "
 		       "frequency-independent mean alpha", what, idx, bands[0], f2,
 		       bands[nb - 1]);
 	else if (fit->status == 3)
@@ -451,6 +448,15 @@ static void fd_log(ac_t *ac, const char *what, int idx,
 	}
 }
 
+/* 実効吸音率 a から境界係数を作る (外壁と障害物の面で共通 — 同じ式で
+ * なければ「吸音率 a の障害物の面 = 吸音率 a の外壁」が崩れる)。
+ * fit が周波数依存 (model != 0) なら抵抗 r に質量 (半セルの質量に足す) か
+ * 剛性 (台形則の状態 psi、係数 C) を加える :
+ *   ma' (v+ - v-) = -(Z_R/2)(v+ + v-) - kappa (psi + dt (v+ + v-)/4) -/+ p
+ *   (ma' = ma + rho c m / dt、kappa = rho c k) から
+ *   v+ = A v- -/+ B p - C psi、A = (ma' - Z_R/2 - kappa dt/4)/den、
+ *   B = 1/den、C = kappa/den、den = ma' + Z_R/2 + kappa dt/4。
+ * 戻り値 1 = 剛 (更新しない — 厳密に無損失)。 */
 static int bnd_coeffs(const ac_t *ac, double a, const ac_fdfit_t *fit,
                       double *Zo, double *A, double *B, double *C, double *zeta)
 {

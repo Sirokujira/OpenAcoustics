@@ -466,18 +466,6 @@ static int parse_obstacle_row(ga_t *g, js_t *j, int level)
 	return 0;
 }
 
-/* ── acoustic.feeds : feed ごとのゲイン・遅延 (ADR-0010 Decision 7) ──
- * [ { gain, delay_s }, ... ] — 並びは .ofd の feed 行の順 (entry #1 =
- * feed #1)。行・キーの省略は既定値 gain = 1 / delay_s = 0 (従来動作)。
- * feed 数を超える行は warning + 無視。範囲外 (|gain| > 1000、delay_s < 0
- * または > 1 s) は既定値に落とさず非零終了する (数値を捏造しない)。
- * FDTD 側 (input_ofdx.c) と対称に実装する。
- *
- * キー名の注意 : acoustic.sources は**使えない**。GUI (OpenFDTD-X) が
- * そのキーを音源一覧 (AcousticSourceTab の配置表) として既に書いており、
- * 意味も並びも別物だから (あちらは GUI が置いた音源、こちらは .ofd の
- * feed 行)。両者を同じキーに載せると、GUI 側が gain 列を足した瞬間に
- * ソルバーが黙って別の意味で読む。 */
 /* acoustic.feeds[].directivity の値 -> バンド別の a[GA_NBAND] (D = a + (1-a) cos)。
  * 名前 (omni / subcardioid / cardioid / supercardioid / hypercardioid /
  * figure8)、数値 a (0..1)、またはバンド別の配列 (125 Hz .. 4 kHz の 6 値まで。
@@ -541,6 +529,18 @@ static int parse_directivity(ga_t *g, js_t *j, int idx, double a[GA_NBAND])
 	return 0;
 }
 
+/* ── acoustic.feeds : feed ごとのゲイン・遅延 (ADR-0010 Decision 7) ──
+ * [ { gain, delay_s }, ... ] — 並びは .ofd の feed 行の順 (entry #1 =
+ * feed #1)。行・キーの省略は既定値 gain = 1 / delay_s = 0 (従来動作)。
+ * feed 数を超える行は warning + 無視。範囲外 (|gain| > 1000、delay_s < 0
+ * または > 1 s) は既定値に落とさず非零終了する (数値を捏造しない)。
+ * FDTD 側 (input_ofdx.c) と対称に実装する。
+ *
+ * キー名の注意 : acoustic.sources は**使えない**。GUI (OpenFDTD-X) が
+ * そのキーを音源一覧 (AcousticSourceTab の配置表) として既に書いており、
+ * 意味も並びも別物だから (あちらは GUI が置いた音源、こちらは .ofd の
+ * feed 行)。両者を同じキーに載せると、GUI 側が gain 列を足した瞬間に
+ * ソルバーが黙って別の意味で読む。 */
 static int parse_feeds(ga_t *g, js_t *j)
 {
 	int idx = 0, warned = 0, b;

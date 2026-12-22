@@ -32,7 +32,6 @@ static void jput_str(FILE *fp, const char *s)
 	fputc('"', fp);
 }
 
-
 /* 周波数依存インピーダンスのフィット 1 個を JSON オブジェクトで出す */
 static void fd_json(FILE *fp, const ac_fdfit_t *fd)
 {

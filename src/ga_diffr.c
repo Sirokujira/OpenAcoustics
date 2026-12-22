@@ -59,6 +59,10 @@
  *   - 稜線上の点の可視性 (音源 -> 点、点 -> 受音点) は他の障害物で判定する
  *     (自分自身の凸形状は、楔の流体側にいる限り経路を遮らない)。稜線の
  *     流体側にいない音源・受音点 (形状の裏側) からは回折しない。
+ *   - 音源・受音点が影の境界に厳密に載る配置 (衝立の上端と同じ高さなど) では、
+ *     跳びの半分ずつが打ち消し合うはずの項が 0 になり合計が合わない。ga_synth が
+ *     鏡像と回折の両方に、僅かにずらした同じ位置を渡して避ける (ga_nudge)。
+ *   - 壁を突き抜けた障害物の稜線は室の中の部分だけを使う。
  *   - 空気吸収と音源の指向性は頂点の経路で評価する (稜線に沿って一定とみなす)。
  */
 #include <math.h>
@@ -70,7 +74,9 @@
 #define GA_DIF_GROW    0.04     /* 刻みの伸び率 (頂点からの距離に対する比) */
 #define GA_DIF_UMIN    1e-12    /* 対数刻みの最小 (稜線長に対する比) */
 #define GA_DIF2_GROW   0.05     /* 2 次回折 : 刻み / 山からの距離 (中点則) */
-#define GA_DIF_WALLEPS 1e-9     /* 稜線が室の壁の上にあるとみなす距離 [m] */
+#define GA_DIF2_WMIN   1e-7     /* 2 次回折 : 山の幅の下限 [m] */
+#define GA_DIF_WALLEPS 1e-6     /* 稜線・障害物が室の壁に接しているとみなす距離 [m] */
+#define GA_DIF_LIFT    1e-5     /* 面に沿う区間の遮蔽を調べるときに面から浮かす距離 [m] */
 
 static double dot3(const double a[3], const double b[3])
 {
@@ -92,19 +98,31 @@ static int unit3(double a[3])
 	return 1;
 }
 
-/* 稜線が室の壁 1 面の上にあるか (両端が同じ壁の平面上) */
-static int edge_on_wall(const ga_t *g, const double p0[3], const double p1[3])
+/* 稜線を室の中へ切り詰める (壁を突き抜けた障害物の、室の外の部分は存在しない)。
+ * 残りが無い・壁 1 面の上に載っているなら 0 */
+static int edge_clip(const ga_t *g, double p0[3], double p1[3])
 {
 	const double lo[3] = { g->x0, g->y0, g->z0 };
 	const double hi[3] = { g->x1, g->y1, g->z1 };
+	double t0 = 0.0, t1 = 1.0, d[3], len, q[3];
 	int a;
+	for (a = 0; a < 3; a++) d[a] = p1[a] - p0[a];
+	len = sqrt(dot3(d, d));
 	for (a = 0; a < 3; a++) {
-		if (fabs(p0[a] - lo[a]) < GA_DIF_WALLEPS && fabs(p1[a] - lo[a]) < GA_DIF_WALLEPS)
-			return 1;
-		if (fabs(p0[a] - hi[a]) < GA_DIF_WALLEPS && fabs(p1[a] - hi[a]) < GA_DIF_WALLEPS)
-			return 1;
+		const double l = lo[a], h = hi[a];
+		if ((p0[a] < l + GA_DIF_WALLEPS && p1[a] < l + GA_DIF_WALLEPS) ||
+		    (p0[a] > h - GA_DIF_WALLEPS && p1[a] > h - GA_DIF_WALLEPS))
+			return 0;                          /* 壁の上か外 */
+		if (p0[a] < l) t0 = fmax(t0, (l - p0[a]) / d[a]);
+		if (p0[a] > h) t0 = fmax(t0, (h - p0[a]) / d[a]);
+		if (p1[a] < l) t1 = fmin(t1, (l - p0[a]) / d[a]);
+		if (p1[a] > h) t1 = fmin(t1, (h - p0[a]) / d[a]);
 	}
-	return 0;
+	if ((t1 - t0) * len < GA_DIF_WALLEPS) return 0;
+	for (a = 0; a < 3; a++) q[a] = p0[a] + t0 * d[a];
+	if (t1 < 1.0) for (a = 0; a < 3; a++) p1[a] = p0[a] + t1 * d[a];
+	if (t0 > 0.0) memcpy(p0, q, sizeof(q));
+	return 1;
 }
 
 /* 稜線 1 本を登録する。nA = 面 A の外向き法線、tA = 稜線から面 A の内側へ
@@ -163,7 +181,7 @@ int ga_diffr_prepare(ga_t *g)
 						p0[w] = p1[w] = sw ? o->hi[w] : o->lo[w];
 						nA[u] = su ? 1.0 : -1.0;        /* 面 A = u 方向の面 */
 						tA[w] = sw ? -1.0 : 1.0;        /* 面 A の内側 (w の反対側) へ */
-						if (edge_on_wall(g, p0, p1)) { g->nedge_wall++; continue; }
+						if (!edge_clip(g, p0, p1)) { g->nedge_wall++; continue; }
 						if (add_edge(g, n, p0, p1, nA, tA, 0.5 * GA_PI, &cap)) goto oom;
 					}
 			}
@@ -193,7 +211,7 @@ int ga_diffr_prepare(ga_t *g)
 							if (scale_ok && db < 1e-9 * sc) ib = q;
 						}
 						if (ia >= 0 && ib >= 0) {
-							double e[3], tA[3], c[3], cn, psi;
+							double e[3], tA[3], c[3], pa[3], pb[3], cn, psi;
 							int j;
 							cn = dot3(o->fn[f], o->fn[h]);
 							if (cn > 1.0) cn = 1.0;
@@ -214,8 +232,9 @@ int ga_diffr_prepare(ga_t *g)
 							c[1] = c[1] / o->fnv[f] - va[1];
 							c[2] = c[2] / o->fnv[f] - va[2];
 							if (dot3(c, tA) < 0.0) { tA[0] = -tA[0]; tA[1] = -tA[1]; tA[2] = -tA[2]; }
-							if (edge_on_wall(g, va, vb)) { g->nedge_wall++; break; }
-							if (add_edge(g, n, va, vb, o->fn[f], tA, psi, &cap)) goto oom;
+							memcpy(pa, va, sizeof(pa)); memcpy(pb, vb, sizeof(pb));
+							if (!edge_clip(g, pa, pb)) { g->nedge_wall++; break; }
+							if (add_edge(g, n, pa, pb, o->fn[f], tA, psi, &cap)) goto oom;
 							break;
 						}
 					}
@@ -230,8 +249,8 @@ int ga_diffr_prepare(ga_t *g)
 	}
 	ga_log(g, "diffraction: first-order edge diffraction (Biot-Tolstoy-Medwin, "
 	       "rigid wedges) on %d edges (%d box, %d polyhedron obstacles); "
-	       "%d edges on room walls skipped (90-degree fluid wedge, no "
-	       "diffraction)", g->nedge, nbox, npoly, g->nedge_wall);
+	       "%d edges on or outside the room walls skipped (90-degree fluid "
+	       "wedge, no diffraction)", g->nedge, nbox, npoly, g->nedge_wall);
 	if (ncurved > 0)
 		ga_log(g, "warning: diffraction: %d curved obstacle(s) have no "
 		       "straight edges and do not diffract (their shadow stays "
@@ -657,13 +676,19 @@ static void edge_mirror(const ga_t *g, const ga_edge_t *e, int w, ga_edge_t *o)
 
 /* 2 本の稜線の間の区間 Z1 -> Z2 が通るか。mid >= 0 なら壁 mid で 1 回反射する :
  * 面に沿った波なので、反射点 X もその障害物の面の上 (壁に接した縁) に
- * なければならない。X を返す。 */
-static int mid_visible(const ga_t *g, const ga_edge_t *e, int mid,
-                       const double Z1[3], const double Z2[3])
+ * なければならない。面の上に載った別の障害物は区間と底面を共有するだけなので、
+ * 区間を面から法線 nf の向きに僅かに浮かせて調べる (浮かせないと素通りする)。 */
+static int mid_visible(const ga_t *g, const ga_edge_t *e, int mid, const double nf[3],
+                       const double Y1[3], const double Y2[3])
 {
+	double Z1[3], Z2[3];
 	const ga_geom_t *o = &g->geom[e->geom];
 	double X[3], q[3], c, d1, d2, t;
 	int a, k;
+	for (k = 0; k < 3; k++) {
+		Z1[k] = Y1[k] + GA_DIF_LIFT * nf[k];
+		Z2[k] = Y2[k] + GA_DIF_LIFT * nf[k];
+	}
 	if (mid < 0) return !ga_seg_blocked(g, Z1, Z2, e->geom);
 	wall_plane(g, mid, &a, &c);
 	d1 = fabs(Z1[a] - c); d2 = fabs(Z2[a] - c);
@@ -672,7 +697,8 @@ static int mid_visible(const ga_t *g, const ga_edge_t *e, int mid,
 	for (k = 0; k < 3; k++) X[k] = Z1[k] + t * (Z2[k] - Z1[k]);
 	X[a] = c;
 	for (k = 0; k < 3; k++)        /* 境界の丸めを避けて僅かに内側で判定 */
-		q[k] = X[k] + 1e-6 * (0.5 * (o->lo[k] + o->hi[k]) - X[k]);
+		q[k] = X[k] - 2.0 * GA_DIF_LIFT * nf[k]
+		     + 1e-6 * (0.5 * (o->lo[k] + o->hi[k]) - X[k]);
 	return ga_solid_inside(o, q[0], q[1], q[2]) &&
 	       !ga_seg_blocked(g, Z1, X, e->geom) && !ga_seg_blocked(g, X, Z2, e->geom);
 }
@@ -693,7 +719,7 @@ static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int
 	const double coef = 0.5 * e1->nu * e2->nu / (64.0 * GA_PI * GA_PI * GA_PI);
 	ga_edge_t em;            /* 展開した e2 */
 	dif_line_t o2, o1;       /* o2 : e2 の点を e1 の座標で、o1 : e1 の点を e2 の座標で */
-	double zS, rS, thS, zR, rR, thR, th12, th21, a1, a2, x;
+	double zS, rS, thS, zR, rR, thR, th12, th21, a1, a2, x, nf[3];
 	wedge_t wa, wb;
 	dif_grid_t out;
 	int k, any = 0;
@@ -708,6 +734,10 @@ static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int
 		return 0;
 	if (thS > e1->thw) thS = e1->thw;
 	if (thR > e2->thw) thR = e2->thw;
+	/* e1 と e2 をつなぐ面の外向き法線 (e1 の面 A か、theta_w 側の面 B) */
+	for (k = 0; k < 3; k++)
+		nf[k] = (th12 == 0.0) ? e1->nA[k]
+		      : sin(e1->thw) * e1->tA[k] - cos(e1->thw) * e1->nA[k];
 	wedge_set(&wa, e1->nu, thS, th12);
 	wedge_set(&wb, e2->nu, th21, thR);
 	/* 影の境界に近い (山が鋭い) 方の端を内側の積分に置く : 内側の山の上では
@@ -734,8 +764,8 @@ static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int
 		double rE = o2.r0 + o2.dr * a2, rF = o1.r0 + o1.dr * a1, w1, w2;
 		w1 = wa.eps * rS * rE / (rS + rE + 1e-300);
 		w2 = wb.eps * rF * rR / (rF + rR);
-		grid_add(&out, a1, (w1 < w2) ? w1 : w2, 1e-6);
-		grid_add(&out, zS, rS, 1e-6);
+		grid_add(&out, a1, (w1 < w2) ? w1 : w2, GA_DIF2_WMIN);
+		grid_add(&out, zS, rS, GA_DIF2_WMIN);
 		grid_add(&out, o2.z0, o2.r0, 1e-3);
 		grid_add(&out, o2.z0 + o2.dz * e2->len, o2.r0 + o2.dr * e2->len, 1e-3);
 	}
@@ -753,17 +783,17 @@ static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int
 		/* 内側 (z2) の刻み : beta2 の山、beta1 の山、z1 と受音点の足 */
 		in.n = 0;
 		grid_add(&in, (zF * rR + zR * rF) / (rF + rR),
-		         wb.eps * rF * rR / (rF + rR), 1e-6);
+		         wb.eps * rF * rR / (rF + rR), GA_DIF2_WMIN);
 		{
 			double den = rS * o2.dz - o2.dr * (z1 - zS);
 			if (fabs(den) > 1e-12) {
 				double c = (rS * (z1 - o2.z0) + o2.r0 * (z1 - zS)) / den;
 				double rE = o2.r0 + o2.dr * c;
-				if (rE > 0.0) grid_add(&in, c, wa.eps * rS * rE / fabs(den), 1e-6);
+				if (rE > 0.0) grid_add(&in, c, wa.eps * rS * rE / fabs(den), GA_DIF2_WMIN);
 			}
 		}
-		grid_add(&in, zF, rF, 1e-6);
-		grid_add(&in, zR, rR, 1e-6);
+		grid_add(&in, zF, rF, GA_DIF2_WMIN);
+		grid_add(&in, zR, rR, GA_DIF2_WMIN);
 		for (y = 0.0; e2->len - y > 1e-12; ) {
 			double h2 = grid_step(&in, y), Z2[3], z2, zE, rE;
 			double m1, m2, m2b, m3, b1, b2, t;
@@ -774,7 +804,7 @@ static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int
 			if (rE < 1e-12) continue;
 			edge_point(e2, z2, Z2);
 			if (!edge_open(g, e2, Z2) || !end_visible(g, e2, Z2, Rv) ||
-			    !mid_visible(g, e1, mid, Z1, Z2))
+			    !mid_visible(g, e1, mid, nf, Z1, Z2))
 				continue;
 			b1 = wedge_beta(&wa, z1, zS, rS, zE, rE, &m1, &m2);
 			b2 = wedge_beta(&wb, z2, zF, rF, zR, rR, &m2b, &m3);
@@ -857,7 +887,8 @@ static int mid_wall_live(const ga_t *g, int geom, int w)
 	int a;
 	double c;
 	wall_plane(g, w, &a, &c);
-	if (fabs(((w & 1) ? o->hi[a] : o->lo[a]) - c) > GA_DIF_WALLEPS) return 0;
+	if ((w & 1) ? (o->hi[a] < c - GA_DIF_WALLEPS) : (o->lo[a] > c + GA_DIF_WALLEPS))
+		return 0;
 	return wall_live(g, w);
 }
 

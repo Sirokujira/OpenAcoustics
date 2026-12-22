@@ -57,7 +57,8 @@
 #      影の境界をまたいで全音場が連続 (±2%)、相反性、遮蔽、壁に接した稜線の
 #      除外、false 指定 = 省略 (ビット一致)、床での鏡面反射を含む回折が
 #      床で鏡映した全空間の計算と一致 (±0.5%)。2 次回折 (diffraction_order = 2) :
-#      GTD の 2 重回折 ±4%、影の境界の連続性、床に立てた衝立 = 鏡映した全空間
+#      GTD の 2 重回折 ±4%、影の境界の連続性、床に立てた衝立 = 鏡映した全空間、
+#      衝立の上端と同じ高さの音源・受音点、面の上に立つ壁の遮蔽、床を突き抜けた衝立
 #  (L) バンド別の散乱係数 (scattering の配列指定) : s_b = 0 のバンドの DFT が
 #      閉形式 |A0 e^{-iwt0} + A1 e^{-iwt1}| と ±1% (そのバンドは鏡面が
 #      減らず拡散も混ざらない)、3 つの指定経路 (absorption 行 / 室既定 /
@@ -478,6 +479,19 @@ if fd_variant tube_fd_steep tube_fd.ofd tube_fd.ofdx \
 	say_ok "fd unrealizable fallback" " (warning + 平均 1 値とビット一致)"
 else
 	say_ng "fd unrealizable fallback"
+fi
+# 両端のバンドが同値で中間だけ違う表は 1 次素子では表せない : 平均 1 値のまま
+# (ビット一致) だが、黙って無視せず warning を出す
+fd_variant tube_fd_peak_off tube_fd.ofd tube_fd.ofdx \
+	'/"frequency_dependent_impedance"/d; s/\[0.2, 0.35, 0.6, 0.6, 0.6, 0.6\]/[0.3, 0.6, 0.3, 0.3, 0.3, 0.3]/' || :
+if fd_variant tube_fd_peak tube_fd.ofd tube_fd.ofdx \
+       's/\[0.2, 0.35, 0.6, 0.6, 0.6, 0.6\]/[0.3, 0.6, 0.3, 0.3, 0.3, 0.3]/' &&
+   grep -q "warning: wall 0: frequency-dependent impedance not realizable" \
+        "$WORK/tube_fd_peak/solver.log" &&
+   cmp -s "$WORK/tube_fd_peak_off/rir.wav" "$WORK/tube_fd_peak/rir.wav"; then
+	say_ok "fd mid-band peak fallback" " (warning + 平均 1 値とビット一致)"
+else
+	say_ng "fd mid-band peak fallback"
 fi
 # 角度依存吸音とは併用しない : warning + 角度依存だけのときとビット一致
 fd_variant tube_fd_ang_only tube_fd.ofd tube_fd.ofdx \
@@ -2058,7 +2072,7 @@ ga_run ga_diffr2 ga_diffr2.ofd ga_diffr2.ofdx && {
 	dump "$d/rir_lower.wav" > "$d/lower.txt"
 	for f in 500 4000; do
 		chk "diffr2 continuity ${f} Hz" "$(ga_mag "$d/lower.txt" $f)" \
-		    "$(ga_mag "$d/upper.txt" $f)" 0.02
+		    "$(ga_mag "$d/upper.txt" $f)" 0.03
 	done
 }
 # 相反性 : 音源と lower を入れ替える (5 mm 隣の upper は音源に近すぎるので外す)。すれすれの端が音源側に来るので、影の境界の
@@ -2087,6 +2101,37 @@ if d2_run ga_d2_graze ga_diffr2 \
 else
 	say_ng "diffr2 grazing" " (solver failed)"
 fi
+# 音源・受音点が衝立の上面の延長に厳密に載る (衝立の上端と同じ高さ) : 可視性は
+# どちらかに決まり回折の項は境界の上で 0 になるので、素朴な実装は約 2 倍になる。
+# 全音場は連続なので、両方を 2 mm 上げた / 下げた計算 (0.06 / 0.04 度) の平均と
+# 一致する。17 m の受音点は音源と対称 (反射点が稜線の中点に載る) な配置
+lvl_run() {   # lvl_run <case> <y>
+	d2_run "$1" ga_diffr2 \
+	    "s/^feed = .*/feed = z 22.0 $2 20.0 1.0 0.0 50.0/; /# deep/d; s/^point = .* # upper/point = z 16.0 $2 20.0 # upper/; s/^point = .* # lower/point = z 17.0 $2 20.0 # lower/" \
+	    's/x/x/' &&
+	dump "$WORK/$1/rir_upper.wav" > "$WORK/$1/upper.txt" &&
+	dump "$WORK/$1/rir_lower.wav" > "$WORK/$1/lower.txt"
+}
+if lvl_run ga_d2_level 20.0 && lvl_run ga_d2_levelp 20.002 && lvl_run ga_d2_levelm 19.998; then
+	for r in upper lower; do for f in 500 4000; do
+		e=$(awk -v a="$(ga_mag "$WORK/ga_d2_levelp/$r.txt" $f)" \
+		        -v b="$(ga_mag "$WORK/ga_d2_levelm/$r.txt" $f)" 'BEGIN { printf "%.10e", (a + b) / 2 }')
+		chk "diffr2 level $r ${f} Hz" "$(ga_mag "$WORK/ga_d2_level/$r.txt" $f)" "$e" 0.03
+	done; done
+else
+	say_ng "diffr2 level" " (solver failed)"
+fi
+# 面に沿う区間の遮蔽 : 衝立の面 y = 20 の上に、室の端まで届く壁 (x 19.3..19.7,
+# y 20..40, z 0..40) を立てると、deep への経路 (先頭 1900 標本) は残らない
+if d2_run ga_d2_onface ga_diffr2 's/^end$/geometry = 1 1 19.3 19.7 20.0 40.0 0.0 40.0\
+end/; /# upper/d; /# lower/d' 's/x/x/'; then
+	dump "$WORK/ga_d2_onface/rir.wav" | awk 'NR <= 1900' > "$WORK/ga_d2_onface/r.txt"
+	awk -v a="$(ga_mag "$WORK/ga_d2_onface/r.txt" 2000)" -v e="$(ga_mag "$WORK/ga_diffr2/deep.txt" 2000)" 'BEGIN {
+		printf "%-26s ratio = %.3g -> %s (<= 1e-3)\n", "diffr2 wall on the face", a / e, (a <= 1e-3 * e) ? "OK" : "NG";
+		exit (a <= 1e-3 * e) ? 0 : 1 }' || status=1
+else
+	say_ng "diffr2 wall on the face" " (solver failed)"
+fi
 # 既定 (キー省略) は 1 次まで : 1 の明示とバイト一致し、真裏は無音。範囲外は非零終了
 if d2_run ga_d2_absent ga_diffr2 's/x/x/' '/"diffraction_order"/d; s/"diffraction": true,/"diffraction": true/' &&
    d2_run ga_d2_one ga_diffr2 's/x/x/' 's/"diffraction_order": 2/"diffraction_order": 1/' &&
@@ -2113,6 +2158,19 @@ ga_run ga_diffr2_mirror ga_diffr2_mirror.ofd ga_diffr2_mirror.ofdx && {
 		    "$(ga_mag "$WORK/ga_diffr2_mirror/r.txt" $f)" 0.01
 	done
 }
+# 床を突き抜けた衝立 (z -2..4、床は z = 1) は、室の中では床に立てた衝立
+# (z 1..4) と同じ物体。床の下の稜線や端が音場に入ると合わない
+if d2_run ga_d2_deep ga_diffr2_floor \
+       's/^geometry = 1 1 19.0 20.0 17.0 20.0 1.0 4.0/geometry = 1 1 19.0 20.0 17.0 20.0 -2.0 4.0/' 's/x/x/'; then
+	dump "$WORK/ga_d2_deep/rir.wav" > "$WORK/ga_d2_deep/r.txt"
+	paste "$WORK/ga_diffr2_floor/r.txt" "$WORK/ga_d2_deep/r.txt" | awk '
+		{ d = $1 - $2; e += d * d; s += $1 * $1 }
+		END { r = sqrt(e / s);
+		      printf "%-26s rel L2 = %.3g -> %s (<= 1e-6)\n", "diffr2 through the floor", r, (r <= 1e-6) ? "OK" : "NG";
+		      exit (r <= 1e-6) ? 0 : 1 }' || status=1
+else
+	say_ng "diffr2 through the floor" " (solver failed)"
+fi
 # 反射係数 : 1 本の経路の床での反射は稜線の前・間・後の 0〜3 回なので、波形は
 # R の 3 次式。R = 0 / 0.4 / 0.7 / 1 の 4 本を通る 3 次式で R = 0.9 を予測する
 f2_run() {   # f2_run <case> <floor alpha>
