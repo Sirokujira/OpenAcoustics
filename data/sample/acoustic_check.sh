@@ -2173,6 +2173,17 @@ if d2_run ga_d2_deep ga_diffr2_floor \
 else
 	say_ng "diffr2 through the floor" " (solver failed)"
 fi
+# 回折の積分は OpenMP で並列だが、足し込みは経路の番号順 : スレッド数 1 と 4 で一致
+mkdir -p "$WORK/ga_d2_t1" "$WORK/ga_d2_t4"
+cp "$SRC/ga_diffr2_floor.ofd" "$SRC/ga_diffr2_floor.ofdx" "$WORK/ga_d2_t1/"
+cp "$SRC/ga_diffr2_floor.ofd" "$SRC/ga_diffr2_floor.ofdx" "$WORK/ga_d2_t4/"
+if OMP_NUM_THREADS=1 "$GA_SOLVER" "$WORK/ga_d2_t1" > /dev/null 2>&1 &&
+   OMP_NUM_THREADS=4 "$GA_SOLVER" "$WORK/ga_d2_t4" > /dev/null 2>&1 &&
+   cmp -s "$WORK/ga_d2_t1/rir.wav" "$WORK/ga_d2_t4/rir.wav"; then
+	say_ok "diffr2 thread invariance" " (1 と 4 スレッドがビット一致)"
+else
+	say_ng "diffr2 thread invariance"
+fi
 # 反射係数 : 1 本の経路の床での反射は稜線の前・間・後の 0〜3 回なので、波形は
 # R の 3 次式。R = 0 / 0.4 / 0.7 / 1 の 4 本を通る 3 次式で R = 0.9 を予測する
 f2_run() {   # f2_run <case> <floor alpha>
@@ -2249,7 +2260,8 @@ fi
 echo "--- (F) ga determinism (bit-identical reruns and thread invariance)"
 # 乱数生成器を使わない (レイ方向は球面フィボナッチ格子、拡散反射の抽選は
 # 決定的な整数ハッシュ、後期残響の符号列は固定初期値の LFSR)。
-# ソルバー自体は OpenMP を使わないので、スレッド数にも依存しない。
+# OpenMP を使うのは回折の積分だけで、足し込みの順序は固定してある (回折の
+# スレッド数不変性は (O) で判定)。
 d="$WORK/ga_lossless"
 cp "$d/rir.wav" "$d/rir_run1.wav"
 if "$GA_SOLVER" "$d" > /dev/null 2>&1 && cmp -s "$d/rir_run1.wav" "$d/rir.wav"; then

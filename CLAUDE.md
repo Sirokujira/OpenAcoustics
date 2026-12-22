@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 267 判定 (FDTD 105 + 幾何音響 162)。1 本のスクリプトが
+# 検証 : 解析解との比較 268 判定 (FDTD 105 + 幾何音響 163)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**267 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**268 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -196,8 +196,13 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    持ち込むと (2) が壊れる。
 5. **決定性**: 乱数生成器を使わない。レイ方向は球面フィボナッチ格子、
    拡散反射の抽選は固定の 32 bit 整数ハッシュ、後期残響の符号列は固定
-   初期値の LFSR。**OpenMP は使わない** (エコーグラム加算がリダクションに
-   なりビット一致を壊すため)。並列化するならビット一致の主張ごと見直すこと ((F))。
+   初期値の LFSR。**OpenMP はレイ・鏡像・合成には使わない**
+   (エコーグラム加算がリダクションになりビット一致を壊すため)。例外は回折の
+   積分 (ga_diffr.c の `tasks_flush`) だけ : 経路族ごとの積分をスレッドごとの
+   作業列で独立に行い、band[] への足し込みは 1 スレッドで経路族の番号順に
+   行うので、スレッド数によらずビット一致する (番人は (O) の
+   「diffr2 thread invariance」)。足し込みを並列側へ移したり、他の処理を並列化
+   するならビット一致の主張ごと見直すこと ((F))。
    準乱数列 (Halton) を拡散反射に使ってはいけない — 直方体の反射列と共鳴して
    平均自由行程が 4V/S から +4.8% ずれ、残響時間がそのまま狂う (実測済み)。
 6. **二重計上の禁止**: 鏡像法が受け持つのは「次数 order 以下・一度も拡散して

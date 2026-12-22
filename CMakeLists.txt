@@ -68,8 +68,8 @@ target_link_libraries(ofdx_acoustic_fdtd PRIVATE ${MATH_LIB})
 # ── 幾何音響ソルバー (高域担当) ───────────────────────────────────
 # FDTD (低域) とは完全に独立した別バイナリ。共有するのは src/wav.c だけで、
 # そのために必要な ac_fopen は src/ga_main.c が定義する (main.c は使わない)。
-# OpenMP は使わない : レイのエコーグラム加算はリダクションになり、
-# スレッド数によるビット一致を壊すため (CLAUDE.md の決定性の規則)。
+# OpenMP は回折の積分だけに使う (足し込みは固定順でビット一致)。レイの
+# エコーグラム加算はリダクションになるので並列化しない (CLAUDE.md の決定性の規則)。
 add_executable(ofdx_acoustic_ga
     src/ga_main.c
     src/ga_input.c
@@ -84,4 +84,7 @@ add_executable(ofdx_acoustic_ga
 )
 
 target_include_directories(ofdx_acoustic_ga PRIVATE ${PROJECT_SOURCE_DIR}/include)
+if(WITH_OPENMP AND OpenMP_C_FOUND)
+    target_link_libraries(ofdx_acoustic_ga PRIVATE OpenMP::OpenMP_C)
+endif()
 target_link_libraries(ofdx_acoustic_ga PRIVATE ${MATH_LIB})

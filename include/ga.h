@@ -264,7 +264,7 @@ typedef struct {
 	ga_edge_t *edge;
 	int        nedge;
 	int        nedge_wall;               /* 室の壁の上にあり除いた稜線の数 */
-	double    *dif;                      /* 広帯域の作業列 (nsamples、回折 1 本分) */
+	double    *dif;                      /* 広帯域の作業列 (スレッドごとに nsamples) */
 	double rsphere_user;                 /* > 0 なら検出球半径を強制 */
 
 	/* 空気吸収 (ISO 9613-1) */
@@ -375,6 +375,7 @@ int    ga_surf_contains(const ga_surf_t *s, const double X[3]);
  *                      別の障害物の平らな面での鏡面反射を各 0〜1 回含む経路も) を band[] へ置く */
 int ga_diffr_prepare(ga_t *g);
 int ga_diffraction(ga_t *g, int r, int si, double *band);
+int ga_dif_threads(void);      /* 回折の積分に使うスレッド数の上限 (OpenMP なしなら 1) */
 int ga_rays(ga_t *g);
 
 /* ga_synth.c : バンド別インパルス列 + エコーグラム -> RIR

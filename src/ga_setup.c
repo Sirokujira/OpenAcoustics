@@ -715,7 +715,7 @@ int ga_setup(ga_t *g)
 
 	/* ── 1 次エッジ回折 (opt-in) : 稜線の抽出と広帯域の作業列 ── */
 	if (g->diffraction) {
-		g->dif = (double *)calloc((size_t)g->nsamples, sizeof(double));
+		g->dif = (double *)calloc((size_t)ga_dif_threads() * g->nsamples, sizeof(double));
 		if (!g->dif) {
 			ga_err(g, "out of memory (diffraction work array)");
 			return 1;

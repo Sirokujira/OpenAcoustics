@@ -75,12 +75,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ga.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define GA_DIF_GROW    0.04     /* 刻みの伸び率 (頂点からの距離に対する比) */
 #define GA_DIF_UMIN    1e-12    /* 対数刻みの最小 (稜線長に対する比) */
 #define GA_DIF2_GROW   0.05     /* 2 次回折 : 刻み / 山からの距離 (中点則) */
 #define GA_DIF2_WMIN   1e-7     /* 2 次回折 : 山の幅の下限 [m] */
 #define GA_DIF_WALLEPS 1e-6     /* 稜線・障害物が室の壁に接しているとみなす距離 [m] */
+#define GA_DIF_NBATCH  80       /* dif_spread がまとめて計算する点数の上限 (3 x 24 以上) */
 #define GA_DIF_LIFT    1e-5     /* 面に沿う区間の遮蔽を調べるときに面から浮かす距離 [m] */
 
 static double dot3(const double a[3], const double b[3])
@@ -298,8 +302,8 @@ static void edge_local(const ga_edge_t *e, const double P[3], double *z,
 	*th = a;
 }
 
-/* 1 刻みの寄与を広帯域の作業列へ 3 次ラグランジュで置く */
-static void dif_put(ga_t *g, double t, double v, int *nlo, int *nhi)
+/* 1 刻みの寄与を広帯域の作業列 dif[nsamples] へ 3 次ラグランジュで置く */
+static void dif_put(const ga_t *g, double *dif, double t, double v, int *nlo, int *nhi)
 {
 	double x = t * (double)GA_FS, n0d = floor(x), D, h[4];
 	int n0, k;
@@ -313,7 +317,7 @@ static void dif_put(ga_t *g, double t, double v, int *nlo, int *nhi)
 	for (k = 0; k < 4; k++) {
 		int idx = n0 - 1 + k;
 		if (idx < 0 || idx >= g->nsamples) continue;
-		g->dif[idx] += v * h[k];
+		dif[idx] += v * h[k];
 		if (idx < *nlo) *nlo = idx;
 		if (idx > *nhi) *nhi = idx;
 	}
@@ -592,7 +596,7 @@ static int live_ends(const ga_t *g, const ga_edge_t *e, const dif_end_t *all, in
 
 /* 稜線 e の 1 本の経路族 (端の変種 Sv -> 稜線 -> Rv) を作業列に積分する。
  * 何か置いたら 1。見かけの頂点の位置を *zc に返す。 */
-static int dif_integrate(ga_t *g, const ga_edge_t *e, const dif_end_t *Sv,
+static int dif_integrate(const ga_t *g, double *dif, const ga_edge_t *e, const dif_end_t *Sv,
                          const dif_end_t *Rv, double sdelay, int *nlo, int *nhi,
                          double *zc)
 {
@@ -636,7 +640,7 @@ static int dif_integrate(ga_t *g, const ga_edge_t *e, const dif_end_t *Sv,
 			um = 0.5 * umin; z = z0 + side * um;
 			v = btm_kernel(&wg, z, zS, rS, zR, rR, &path);
 			if (edge_point_visible(g, e, z, Sv, Rv)) {
-				dif_put(g, sdelay + path / GA_C0, v * umin, nlo, nhi);
+				dif_put(g, dif, sdelay + path / GA_C0, v * umin, nlo, nhi);
 				any = 1;
 			}
 			u = umin;
@@ -653,7 +657,7 @@ static int dif_integrate(ga_t *g, const ga_edge_t *e, const dif_end_t *Sv,
 			v = btm_kernel(&wg, z, zS, rS, zR, rR, &path);
 			if (sdelay + path / GA_C0 < g->duration &&
 			    edge_point_visible(g, e, z, Sv, Rv)) {
-				dif_put(g, sdelay + path / GA_C0, v * (un - u), nlo, nhi);
+				dif_put(g, dif, sdelay + path / GA_C0, v * (un - u), nlo, nhi);
 				any = 1;
 			}
 			u = un;
@@ -728,13 +732,15 @@ static double clamp01(double x, double len)
 	return (x < 0.0) ? 0.0 : (x > len) ? len : x;
 }
 
-/* 幅 hi >= lo の 2 つの箱の畳み込み (面積 1 の台形) の累積分布 */
+/* 幅 hi >= lo の 2 つの箱の畳み込み (面積 1 の台形) の累積分布。分岐を選択で
+ * 書いてあるのはベクトル化のため (lo = 0 では half = top なので 0 除算の枝は
+ * 選ばれない) */
 static double trap_cdf(double x, double hi, double lo)
 {
-	double half = 0.5 * (hi + lo), top = 0.5 * (hi - lo), d = fabs(x), c;
-	if (d >= half) c = 0.5;
-	else if (d <= top) c = d / hi;
-	else c = 0.5 - 0.5 * (half - d) * (half - d) / (hi * lo);
+	double half = 0.5 * (hi + lo), top = 0.5 * (hi - lo), d = fabs(x);
+	double c1 = d / hi, c2 = 0.5 - 0.5 * (half - d) * (half - d) / (hi * lo);
+	double c = (d <= top) ? c1 : c2;
+	c = (d >= half) ? 0.5 : c;
 	return (x < 0.0) ? 0.5 - c : 0.5 + c;
 }
 
@@ -743,20 +749,51 @@ static double trap_cdf(double x, double hi, double lo)
  * 畳み込み = 台形になり、隣のマスの台形と隙間なくつながる。さらに大きい方の
  * 幅の箱で均して隣と重ね、マスごとの値の段差が高域の雑音になるのを防ぐ
  * (どれも対称で面積 1 なので、総和と平均到達時刻は変わらない)。 */
-static void dif_spread(ga_t *g, double t, double a, double b, double v,
+static void dif_spread(const ga_t *g, double *dif, double t, double a, double b, double v,
                        int *nlo, int *nhi)
 {
 	double hi = (a > b) ? a : b, lo = (a > b) ? b : a;
 	double half = hi + 0.5 * lo, wid = 2.0 * half * GA_FS, sum = 0.0;
 	int n, k, pass;
-	if (wid < 0.7) { dif_put(g, t, v, nlo, nhi); return; }
+	if (wid < 0.7) { dif_put(g, dif, t, v, nlo, nhi); return; }
 	n = (int)ceil((wid > 24.0) ? wid : 3.0 * wid);
+	if (n <= GA_DIF_NBATCH && (t - half) * GA_FS >= 2.0 &&
+	    (t + half) * GA_FS < (double)(g->nsamples - 3)) {
+		/* 2 次回折の計算時間の大半を占めるので、重みと分数遅延の係数をまとめて
+		 * 計算する。演算と足し込みの順序は下の一般の場合 (dif_put を 1 点ずつ)
+		 * と同じで、結果はビット一致する */
+		double w[GA_DIF_NBATCH], h0[GA_DIF_NBATCH], h1[GA_DIF_NBATCH];
+		double h2[GA_DIF_NBATCH], h3[GA_DIF_NBATCH];
+		int i0[GA_DIF_NBATCH];
+		for (k = 0; k < n; k++) {
+			double d = half * (2.0 * (k + 0.5) / n - 1.0);
+			double x = (t + d) * (double)GA_FS, D;
+			int m = (int)x;                /* x > 0 なので floor と同じ */
+			D = 1.0 + (x - (double)m);
+			w[k] = trap_cdf(d + 0.5 * hi, hi, lo) - trap_cdf(d - 0.5 * hi, hi, lo);
+			i0[k] = m - 1;
+			h0[k] = (D - 1.0) * (D - 2.0) * (D - 3.0) / (-6.0);
+			h1[k] = (D - 0.0) * (D - 2.0) * (D - 3.0) / (2.0);
+			h2[k] = (D - 0.0) * (D - 1.0) * (D - 3.0) / (-2.0);
+			h3[k] = (D - 0.0) * (D - 1.0) * (D - 2.0) / (6.0);
+		}
+		for (k = 0; k < n; k++) sum += w[k];
+		for (k = 0; k < n; k++) {
+			double *q = dif + i0[k];
+			double u = v * w[k] / sum;
+			q[0] += u * h0[k]; q[1] += u * h1[k];
+			q[2] += u * h2[k]; q[3] += u * h3[k];
+		}
+		if (i0[0] < *nlo) *nlo = i0[0];
+		if (i0[n - 1] + 3 > *nhi) *nhi = i0[n - 1] + 3;
+		return;
+	}
 	for (pass = 0; pass < 2; pass++)
 		for (k = 0; k < n; k++) {
 			double d = half * (2.0 * (k + 0.5) / n - 1.0);
 			double w = trap_cdf(d + 0.5 * hi, hi, lo) - trap_cdf(d - 0.5 * hi, hi, lo);
 			if (pass == 0) sum += w;
-			else dif_put(g, t + d, v * w / sum, nlo, nhi);
+			else dif_put(g, dif, t + d, v * w / sum, nlo, nhi);
 		}
 }
 
@@ -813,7 +850,7 @@ static int mid_visible(const ga_t *g, const ga_edge_t *e, int mid, const double 
  * (1 次の核 -nu/(4 pi) beta/(m l) を 2 回掛け、振幅規約の 1/(4 pi) を掛ける)。
  * 1/2 は、e1 から e2 へ剛な面に沿って伝わる波が面での反射を既に含む
  * (圧力が 2 倍) ので、e2 への入射波としては半分になるため。 */
-static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int mid,
+static int dif_integrate2(const ga_t *g, double *dif, const ga_edge_t *e1, const ga_edge_t *e2, int mid,
                           const dif_end_t *Sv, const dif_end_t *Rv, double sdelay,
                           int *nlo, int *nhi, double *z1c, double *z2c)
 {
@@ -845,7 +882,7 @@ static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int
 	 * 経路長が z2 について極小で、z1 方向の変化量がそのまま時間幅になる。
 	 * 応答は端の入れ替えについて対称 (相反性) なので、入れ替えて計算する */
 	if (wa.eps < wb.eps)
-		return dif_integrate2(g, e2, e1, mid, Rv, Sv, sdelay, nlo, nhi, z2c, z1c);
+		return dif_integrate2(g, dif, e2, e1, mid, Rv, Sv, sdelay, nlo, nhi, z2c, z1c);
 
 	/* 最短経路 (経路長は (z1, z2) の凸関数 — 交互に最小化) */
 	a1 = 0.5 * e1->len; a2 = 0.5 * e2->len;
@@ -913,7 +950,7 @@ static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int
 			t = sdelay + (m1 + m2 + m3) / GA_C0;
 			if (t >= g->duration) continue;
 			/* 経路時間の z1, z2 方向の変化量 (マスの幅ぶん) */
-			dif_spread(g, t, fabs(m1p + (z1 - zE) / m2) * h1 / GA_C0,
+			dif_spread(g, dif, t, fabs(m1p + (z1 - zE) / m2) * h1 / GA_C0,
 			           fabs((z2 - zF) / m2 + (z2 - zR) / m3) * h2 / GA_C0,
 			           coef * b1 * b2 / (m1 * m2 * m3) * h1 * h2, nlo, nhi);
 			any = 1;
@@ -922,13 +959,13 @@ static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int
 	return any;
 }
 
-/* 作業列 dif[nlo..nhi] を band[] へ足して消す。バンド別の係数は最短経路の
+/* 1 本の経路族の波形 x[0..nhi-nlo] (先頭が標本 nlo) を band[] へ足す。バンド別の係数は最短経路の
  * 通過点 (Z1 = 音源側、Z2 = 受音点側の稜線の点) と展開した経路長 L で評価する :
  * 音源ゲイン・空気吸収・鏡面反射・音源の指向性 (実の音源から最初の点 —
  * 反射点か稜線 — への方向) */
 static void dif_flush(ga_t *g, int si, double *band, const dif_end_t *Sv,
                       const dif_end_t *Rv, const double Z1[3], const double Z2[3],
-                      int mid, int nlo, int nhi)
+                      int mid, const double *x, int nlo, int nhi)
 {
 	const double *sdir = NULL, *saim = NULL;
 	double amp[GA_NBAND], fS[GA_NBAND], fR[GA_NBAND], fM[GA_NBAND];
@@ -967,11 +1004,10 @@ static void dif_flush(ga_t *g, int si, double *band, const dif_end_t *Sv,
 		if (sdir) amp[b] *= sdir[b] + (1.0 - sdir[b]) * ce;
 	}
 	for (nn = nlo; nn <= nhi; nn++) {
-		const double v = g->dif[nn];
+		const double v = x[nn - nlo];
 		if (v != 0.0)
 			for (b = 0; b < GA_NBAND; b++)
 				band[(size_t)b * g->nsamples + nn] += amp[b] * v;
-		g->dif[nn] = 0.0;
 	}
 }
 
@@ -1014,6 +1050,95 @@ static int mid_live(const ga_t *g, int geom, int w)
 	return surf_live(g, w);
 }
 
+/* 積分 1 本ぶんの仕事 (経路族) と結果 */
+typedef struct {
+	const ga_edge_t *e1, *e2;   /* e2 = NULL なら 1 次 */
+	int       mid;              /* 稜線の間で反射する面 (-1 = なし) */
+	dif_end_t Sv, Rv;
+	int       nlo, nhi;         /* 結果の標本の範囲 (nhi < nlo = 何も届かない) */
+	double    z1, z2;           /* 最短経路の通過点 */
+	double   *x;                /* 波形 [nlo..nhi] */
+	int       oom;
+} dif_task_t;
+
+#define GA_DIF_BATCH 256        /* 一度に積分して保持する経路族の数 */
+
+int ga_dif_threads(void)
+{
+#ifdef _OPENMP
+	int n = omp_get_max_threads();
+	return (n > 0) ? n : 1;
+#else
+	return 1;
+#endif
+}
+
+/* 1 本積分し、作業列から結果の範囲だけを写し取って作業列を 0 に戻す */
+static void task_run(const ga_t *g, double *dif, double sdelay, dif_task_t *k)
+{
+	int hit;
+	k->nlo = g->nsamples; k->nhi = -1;
+	k->z1 = k->z2 = 0.0;
+	k->x = NULL; k->oom = 0;
+	if (k->e2)
+		hit = dif_integrate2(g, dif, k->e1, k->e2, k->mid, &k->Sv, &k->Rv, sdelay,
+		                     &k->nlo, &k->nhi, &k->z1, &k->z2);
+	else
+		hit = dif_integrate(g, dif, k->e1, &k->Sv, &k->Rv, sdelay,
+		                    &k->nlo, &k->nhi, &k->z1);
+	if (k->nhi < k->nlo) return;
+	if (hit) {
+		size_t nb = (size_t)(k->nhi - k->nlo + 1) * sizeof(double);
+		k->x = (double *)malloc(nb);
+		if (k->x) memcpy(k->x, dif + k->nlo, nb);
+		else k->oom = 1;
+	}
+	memset(dif + k->nlo, 0, (size_t)(k->nhi - k->nlo + 1) * sizeof(double));
+}
+
+/* たまった仕事 task[0..n-1] を積分し、band[] へ足す。
+ *
+ * 積分だけを並列にする : 仕事ごとの積分は他と独立で、スレッドごとの作業列
+ * (g->dif + スレッド番号 x nsamples) に書き、結果を仕事ごとに分けて保持する。
+ * band[] への足し込みは 1 スレッドで仕事の番号順に行うので、浮動小数点の
+ * 加算の順序はスレッド数や割り当てに依らず、結果はビット一致する
+ * (リダクションを使わない — 検証 F)。 */
+static int tasks_flush(ga_t *g, int ri, int si, double *band, dif_task_t *task, int n)
+{
+	const double sdelay = g->srcdelay[si];
+	int i, oom = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+	for (i = 0; i < n; i++) {
+		int th = 0;
+#ifdef _OPENMP
+		th = omp_get_thread_num();
+#endif
+		task_run(g, g->dif + (size_t)th * g->nsamples, sdelay, &task[i]);
+	}
+	for (i = 0; i < n; i++) {
+		const dif_task_t *k = &task[i];
+		double Z1[3], Z2[3];
+		if (k->oom) oom = 1;
+		if (!k->x) continue;
+		if (!oom) {
+			edge_point(k->e1, k->z1, Z1);
+			if (k->e2) edge_point(k->e2, k->z2, Z2);
+			else memcpy(Z2, Z1, sizeof(Z2));
+			dif_flush(g, si, band, &k->Sv, &k->Rv, Z1, Z2, k->mid, k->x, k->nlo, k->nhi);
+			if (k->e2) g->recv[ri].ndiff2++;
+			else {
+				g->recv[ri].ndiff++;
+				if (k->Sv.ref >= 0 || k->Rv.ref >= 0) g->recv[ri].ndiff_refl++;
+			}
+		}
+		free(k->x);
+	}
+	if (oom) ga_err(g, "out of memory (diffraction waveforms)");
+	return oom;
+}
+
 /* 音源 si -> 受音点 ri の回折 (1 次、diffraction_order = 2 なら 2 次も。
  * 反射を含む経路も) を band[] へ置く */
 int ga_diffraction(ga_t *g, int ri, int si, double *band)
@@ -1021,38 +1146,39 @@ int ga_diffraction(ga_t *g, int ri, int si, double *band)
 	const double S[3] = { g->feedpos[3 * si + 0], g->feedpos[3 * si + 1],
 	                      g->feedpos[3 * si + 2] };
 	const double R[3] = { g->recv[ri].x, g->recv[ri].y, g->recv[ri].z };
-	const double sdelay = g->srcdelay[si];
 	dif_end_t *buf, *as, *ar, *sv, *rv;
-	int k, k2, i, j, nas, nar, ns, nr;
+	dif_task_t *task;
+	int k, k2, i, j, nas, nar, ns, nr, nt = 0, rc = 0;
 
 	if (!g->diffraction || g->nedge == 0) return 0;
 	buf = (dif_end_t *)malloc(4 * ((size_t)g->nsurf + 1) * sizeof(dif_end_t));
-	if (!buf) {
+	task = (dif_task_t *)malloc(GA_DIF_BATCH * sizeof(dif_task_t));
+	if (!buf || !task) {
 		ga_err(g, "out of memory (diffraction image points)");
+		free(buf);
+		free(task);
 		return 1;
 	}
 	as = buf; ar = as + g->nsurf + 1; sv = ar + g->nsurf + 1; rv = sv + g->nsurf + 1;
 	nas = make_ends(g, S, as);
 	nar = make_ends(g, R, ar);
-	for (k = 0; k < g->nedge; k++) {
+	for (k = 0; k < g->nedge && !rc; k++) {
 		const ga_edge_t *e = &g->edge[k];
 		ns = live_ends(g, e, as, nas, sv);
 		nr = live_ends(g, e, ar, nar, rv);
 		for (i = 0; i < ns; i++)
-			for (j = 0; j < nr; j++) {
-				double zc, Z[3];
-				int nlo = g->nsamples, nhi = -1;
+			for (j = 0; j < nr && !rc; j++) {
+				dif_task_t *q = &task[nt];
 				if (fmin(sv[i].zhi, rv[j].zhi) <= fmax(sv[i].zlo, rv[j].zlo)) continue;
-				if (!dif_integrate(g, e, &sv[i], &rv[j], sdelay, &nlo, &nhi, &zc) ||
-				    nhi < nlo)
-					continue;
-				edge_point(e, zc, Z);
-				dif_flush(g, si, band, &sv[i], &rv[j], Z, Z, -1, nlo, nhi);
-				g->recv[ri].ndiff++;
-				if (sv[i].ref >= 0 || rv[j].ref >= 0) g->recv[ri].ndiff_refl++;
+				q->e1 = e; q->e2 = NULL; q->mid = -1;
+				q->Sv = sv[i]; q->Rv = rv[j];
+				if (++nt == GA_DIF_BATCH) {
+					rc = tasks_flush(g, ri, si, band, task, nt);
+					nt = 0;
+				}
 			}
 	}
-	for (k = 0; k < g->nedge && g->diffraction_order >= 2; k++) {
+	for (k = 0; k < g->nedge && g->diffraction_order >= 2 && !rc; k++) {
 		const ga_edge_t *e1 = &g->edge[k];
 		ns = live_ends(g, e1, as, nas, sv);
 		for (k2 = 0; k2 < g->nedge; k2++) {
@@ -1063,20 +1189,20 @@ int ga_diffraction(ga_t *g, int ri, int si, double *band)
 			for (mid = -1; mid < g->nsurf; mid++) {
 				if (mid >= 0 && !mid_live(g, e1->geom, mid)) continue;
 				for (i = 0; i < ns; i++)
-					for (j = 0; j < nr; j++) {
-						double z1, z2, Z1[3], Z2[3];
-						int nlo = g->nsamples, nhi = -1;
-						if (!dif_integrate2(g, e1, e2, mid, &sv[i], &rv[j], sdelay,
-						                    &nlo, &nhi, &z1, &z2) || nhi < nlo)
-							continue;
-						edge_point(e1, z1, Z1);
-						edge_point(e2, z2, Z2);
-						dif_flush(g, si, band, &sv[i], &rv[j], Z1, Z2, mid, nlo, nhi);
-						g->recv[ri].ndiff2++;
+					for (j = 0; j < nr && !rc; j++) {
+						dif_task_t *q = &task[nt];
+						q->e1 = e1; q->e2 = e2; q->mid = mid;
+						q->Sv = sv[i]; q->Rv = rv[j];
+						if (++nt == GA_DIF_BATCH) {
+							rc = tasks_flush(g, ri, si, band, task, nt);
+							nt = 0;
+						}
 					}
 			}
 		}
 	}
+	if (!rc && nt > 0) rc = tasks_flush(g, ri, si, band, task, nt);
 	free(buf);
-	return 0;
+	free(task);
+	return rc;
 }
