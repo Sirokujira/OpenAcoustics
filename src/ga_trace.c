@@ -124,6 +124,18 @@ static int any_obstacle_hits(const ga_t *g, const double p0[3], const double p1[
 	return 0;
 }
 
+/* 障害物 n が線分を遮るか (any_obstacle_hits の 1 個ぶん) */
+int ga_seg_hits(const ga_t *g, int n, const double p0[3], const double p1[3])
+{
+	const ga_geom_t *o = &g->geom[n];
+	double d[3], t, nrm[3];
+	int face;
+	if (!o->ok) return 0;
+	if (o->kind == GA_SOLID_BOX) return seg_hits_box(p0, p1, o->lo, o->hi);
+	d[0] = p1[0] - p0[0]; d[1] = p1[1] - p0[1]; d[2] = p1[2] - p0[2];
+	return ga_solid_entry(o, p0, d, GA_SEG_EPS, 1.0 - GA_SEG_EPS, &t, nrm, &face);
+}
+
 /* 回折の可視性 : any_obstacle_hits と同じ判定で、障害物 skip を除く
  * (稜線の点は自分の形状の表面にあるので、それ自身は遮蔽に数えない —
  * 凸形状は楔の流体側からの経路を遮らない)。 */

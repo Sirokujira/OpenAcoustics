@@ -243,6 +243,7 @@ int ga_synth(ga_t *g)
 			g->recv[r].ndiff = 0;
 			g->recv[r].ndiff_refl = 0;
 			g->recv[r].ndiff2 = 0;
+			g->recv[r].ndiff_gap = 0;
 			for (sidx = 0; sidx < g->nsrc; sidx++) {
 				int rc;
 				if (nudge) nudge_pair(g, r, sidx, save);
@@ -258,6 +259,10 @@ int ga_synth(ga_t *g)
 				ga_log(g, "point #%d: second-order diffraction from %d (source, "
 				       "edge pair, reflection) path families", r + 1,
 				       g->recv[r].ndiff2);
+			if (g->diffraction && g->diffraction_order >= 2 && g->diffraction_gap)
+				ga_log(g, "point #%d: second-order diffraction across the gap "
+				       "between obstacles from %d path families", r + 1,
+				       g->recv[r].ndiff_gap);
 		}
 		synth_tail(g, r, g->band);
 
