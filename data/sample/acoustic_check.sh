@@ -2265,7 +2265,9 @@ gtdg() {   # gtdg <skew 0/1> <r1> <w> <r3> <thS> <th12> <th21> <thR> <f>
 		function D(x, y,   n, q) { n = 1.5; q = pi / 180;
 		  return sin(pi / n) / (n * sqrt(4 * pi * pi * f / 343)) * (1 / (cos(pi / n) - cos((x - y) * q / n)) + 1 / (cos(pi / n) - cos((x + y) * q / n))) }
 		BEGIN { v = D(b, a) * D(e, c) / (4 * pi);
-		        v /= sk ? sqrt(r1 * (r1 + w) * r3 * (w + r3)) : sqrt(r1 * w * r3 * (r1 + w + r3));
+		        # v /= a ? b : c は macOS の awk が (v /= a) ? .. と読むので分ける
+		        if (sk + 0) v = v / sqrt(r1 * (r1 + w) * r3 * (w + r3));
+		        else v = v / sqrt(r1 * w * r3 * (r1 + w + r3));
 		        printf "%.10e", (v < 0) ? -v : v }'
 }
 gap_run() {   # gap_run <case> <元のケース> <ofd の sed 式> <ofdx の sed 式>
