@@ -1,0 +1,947 @@
+/* ga_diffr.c — 障害物の稜線からのエッジ回折 (Biot–Tolstoy–Medwin、1 次・2 次)
+ *
+ * .ofdx の acoustic.ga.diffraction = true で有効 (既定 false = 従来どおり
+ * 回折なし — rir.wav はビット一致)。幾何音響の直接音・鏡像は可視性で鋭く
+ * 切れる (影の側は 0) ので、障害物の稜線 (楔) が作る回折波を時間領域の
+ * 厳密解で足す。
+ *
+ * ── 定式化 (Svensson, Fred & Vanderkooy, JASA 106 (1999) 2331) ──
+ * 剛な楔 (流体側の角 theta_w、nu = pi/theta_w) の有限長の稜線に対する
+ * 1 次回折のインパルス応答は、稜線上の点 z を通る経路の重ね合わせ
+ *   h(t) = -(nu / (4 pi)) int delta(t - (m+l)/c) beta(z) / (m l) dz
+ *   beta = sum_{+-,+-} sin(phi) / (cosh(nu eta) - cos(phi)),
+ *          phi = nu (pi +- theta_S +- theta_R)
+ *   eta  = acosh[(m l + (z - z_S)(z - z_R)) / (r_S r_R)]
+ * (m, l = 音源・受音点から z までの距離、r = 稜線からの距離、theta = 面 A
+ * から流体側に測った角、z_S, z_R = 稜線方向の座標)。これは直接音を
+ * delta(t - r/c)/r とする規約なので、本ソルバーの振幅規約 1/(4 pi r) に
+ * 合わせて 1/(4 pi) を掛ける : 係数 -nu/(16 pi^2)。無限長の稜線では
+ * Biot–Tolstoy の厳密解そのもので、
+ *   - 影の境界・反射の境界で、幾何音響の音 (直接音・鏡像) が途切れる跳びを
+ *     ちょうど打ち消す (全音場が境界をまたいで連続 — 検証 O)
+ *   - 影の奥の高域では Keller の GTD に漸近する (検証 O)
+ * 直方体の室の 90 度の角 (nu = 2) では回折が厳密に 0 (鏡像法で厳密に解ける)
+ * なので、室の稜線は扱わない。
+ *
+ * ── 離散化 ──
+ * 稜線を見かけの頂点 z0 (m + l が最小の点) で 2 つに分け、z0 からの距離 u
+ * について、頂点の近くは対数刻み (影の境界の近くで被積分関数が
+ * 1/(A + B u^2) 型の鋭い山になる — 解析的に積分可能で、刻みを 12 桁に
+ * わたって細かくして解像する)、それより先は時間刻みの 1/4 以下になる
+ * 一様刻み du = c / (8 fs) の中点則で積分する。各刻みの寄与 (値 x du) は
+ * 到達時刻 (m+l)/c に鏡像と同じ 3 次ラグランジュの分数遅延で置く (標本和 =
+ * 積分値、1 次モーメント = 到達時刻が厳密)。
+ * 数値の桁落ち対策 : eta は acosh(1 + x) を x から直接
+ * log1p(x + sqrt(x (x+2))) で、x の分子 m l + A B - r_S r_R は
+ * (r_S B + r_R A)^2 / (m l + r_S r_R - A B) の形で求める (頂点の近くで
+ * x ~ u^2 が 1e-16 を下回っても相対精度を保つ)。分母は
+ * 2 sinh^2(nu eta/2) + 2 sin^2(phi/2) (cosh - cos の差を引き算しない)。
+ *
+ * ── 範囲 (正直な現状) ──
+ *   - 1 次の回折 (音源 -> 稜線 -> 受音点) と、稜線の前・後・両方に**室の壁での
+ *     鏡面反射を 1 回ずつ**含む経路 (床で反射してから稜線で回折する等)。後者は
+ *     音源・受音点を壁で鏡映した像に同じ BTM を使う (展開した直線経路 — 剛な
+ *     平面での鏡像の原理そのもの)。反射係数・散乱の抜け (sqrt(1 - s_b))・
+ *     角度依存吸音は鏡像法と同じ式を見かけの頂点の経路で評価する。
+ *     障害物の面での反射を含む回折は扱わない。
+ *   - 2 次の回折 (音源 -> 稜線 -> 稜線 -> 受音点) は acoustic.ga.diffraction_order
+ *     = 2 のとき (既定 1)、**同じ障害物の 1 つの面でつながる 2 本の稜線**に
+ *     ついて扱う (dif_integrate2 — 衝立・箱を越える / 回り込む経路)。障害物が
+ *     接している壁では、2 本の稜線の間での鏡面反射も含む。別々の障害物の稜線の
+ *     間の回折と 3 次以上は扱わない。
+ *   - 剛な楔の厳密解。障害物に吸音の材質があっても回折は剛体として計算する
+ *     (solver.log に warning)。
+ *   - 対象は直方体 (12 本) と多面体 (三角柱・角錐台の稜線)。曲面の障害物
+ *     (楕円体・楕円柱・円錐台) の稜線 (端面の縁の円など) は扱わない。
+ *   - 室の壁に接している稜線 (床に置いた箱の底の 4 本など) は扱わない —
+ *     流体側の楔は壁と障害物の面で 90 度になり、回折は厳密に 0
+ *     (直方体の箱なら厳密、斜めの面なら近似 — log に本数を出す)。
+ *   - 稜線上の点の可視性 (音源 -> 点、点 -> 受音点) は他の障害物で判定する
+ *     (自分自身の凸形状は、楔の流体側にいる限り経路を遮らない)。稜線の
+ *     流体側にいない音源・受音点 (形状の裏側) からは回折しない。
+ *   - 音源・受音点が影の境界に厳密に載る配置 (衝立の上端と同じ高さなど) では、
+ *     跳びの半分ずつが打ち消し合うはずの項が 0 になり合計が合わない。ga_synth が
+ *     鏡像と回折の両方に、僅かにずらした同じ位置を渡して避ける (ga_nudge)。
+ *   - 壁を突き抜けた障害物の稜線は室の中の部分だけを使う。
+ *   - 空気吸収と音源の指向性は頂点の経路で評価する (稜線に沿って一定とみなす)。
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ga.h"
+
+#define GA_DIF_GROW    0.04     /* 刻みの伸び率 (頂点からの距離に対する比) */
+#define GA_DIF_UMIN    1e-12    /* 対数刻みの最小 (稜線長に対する比) */
+#define GA_DIF2_GROW   0.05     /* 2 次回折 : 刻み / 山からの距離 (中点則) */
+#define GA_DIF2_WMIN   1e-7     /* 2 次回折 : 山の幅の下限 [m] */
+#define GA_DIF_WALLEPS 1e-6     /* 稜線・障害物が室の壁に接しているとみなす距離 [m] */
+#define GA_DIF_LIFT    1e-5     /* 面に沿う区間の遮蔽を調べるときに面から浮かす距離 [m] */
+
+static double dot3(const double a[3], const double b[3])
+{
+	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static void cross3(const double a[3], const double b[3], double c[3])
+{
+	c[0] = a[1] * b[2] - a[2] * b[1];
+	c[1] = a[2] * b[0] - a[0] * b[2];
+	c[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static int unit3(double a[3])
+{
+	double l = sqrt(dot3(a, a));
+	if (l <= 0.0) return 0;
+	a[0] /= l; a[1] /= l; a[2] /= l;
+	return 1;
+}
+
+/* 稜線を室の中へ切り詰める (壁を突き抜けた障害物の、室の外の部分は存在しない)。
+ * 残りが無い・壁 1 面の上に載っているなら 0 */
+static int edge_clip(const ga_t *g, double p0[3], double p1[3])
+{
+	const double lo[3] = { g->x0, g->y0, g->z0 };
+	const double hi[3] = { g->x1, g->y1, g->z1 };
+	double t0 = 0.0, t1 = 1.0, d[3], len, q[3];
+	int a;
+	for (a = 0; a < 3; a++) d[a] = p1[a] - p0[a];
+	len = sqrt(dot3(d, d));
+	for (a = 0; a < 3; a++) {
+		const double l = lo[a], h = hi[a];
+		if ((p0[a] < l + GA_DIF_WALLEPS && p1[a] < l + GA_DIF_WALLEPS) ||
+		    (p0[a] > h - GA_DIF_WALLEPS && p1[a] > h - GA_DIF_WALLEPS))
+			return 0;                          /* 壁の上か外 */
+		if (p0[a] < l) t0 = fmax(t0, (l - p0[a]) / d[a]);
+		if (p0[a] > h) t0 = fmax(t0, (h - p0[a]) / d[a]);
+		if (p1[a] < l) t1 = fmin(t1, (l - p0[a]) / d[a]);
+		if (p1[a] > h) t1 = fmin(t1, (h - p0[a]) / d[a]);
+	}
+	if ((t1 - t0) * len < GA_DIF_WALLEPS) return 0;
+	for (a = 0; a < 3; a++) q[a] = p0[a] + t0 * d[a];
+	if (t1 < 1.0) for (a = 0; a < 3; a++) p1[a] = p0[a] + t1 * d[a];
+	if (t0 > 0.0) memcpy(p0, q, sizeof(q));
+	return 1;
+}
+
+/* 稜線 1 本を登録する。nA = 面 A の外向き法線、tA = 稜線から面 A の内側へ
+ * 向かう面内の単位ベクトル、psi = 2 面の外向き法線のなす角 (流体側の角は
+ * pi + psi)。 */
+static int add_edge(ga_t *g, int geom, const double p0[3], const double p1[3],
+                    const double nA[3], const double tA[3], double psi, int *cap)
+{
+	ga_edge_t *e;
+	double d[3];
+	if (g->nedge >= *cap) {
+		int nc = (*cap > 0) ? *cap * 2 : 32;
+		ga_edge_t *ne = (ga_edge_t *)realloc(g->edge, (size_t)nc * sizeof(ga_edge_t));
+		if (!ne) return 1;
+		g->edge = ne;
+		*cap = nc;
+	}
+	e = &g->edge[g->nedge];
+	memset(e, 0, sizeof(*e));
+	d[0] = p1[0] - p0[0]; d[1] = p1[1] - p0[1]; d[2] = p1[2] - p0[2];
+	e->len = sqrt(dot3(d, d));
+	if (e->len < 1e-9) return 0;
+	e->e[0] = d[0] / e->len; e->e[1] = d[1] / e->len; e->e[2] = d[2] / e->len;
+	memcpy(e->p0, p0, sizeof(e->p0));
+	memcpy(e->nA, nA, sizeof(e->nA));
+	memcpy(e->tA, tA, sizeof(e->tA));
+	e->thw = GA_PI + psi;
+	e->nu = GA_PI / e->thw;
+	e->geom = geom;
+	g->nedge++;
+	return 0;
+}
+
+/* ── 稜線の抽出 (setup から 1 回) ── */
+int ga_diffr_prepare(ga_t *g)
+{
+	int n, cap = 0, nbox = 0, npoly = 0, ncurved = 0, nmat = 0;
+	g->nedge = 0;
+	g->nedge_wall = 0;
+	if (!g->diffraction) return 0;
+	for (n = 0; n < g->ngeom; n++) {
+		const ga_geom_t *o = &g->geom[n];
+		int before = g->nedge;
+		if (!o->ok) continue;
+		if (o->kind == GA_SOLID_CURVED) { ncurved++; continue; }
+		if (o->kind == GA_SOLID_BOX) {
+			int a, su, sw;
+			nbox++;
+			for (a = 0; a < 3; a++) {
+				const int u = (a + 1) % 3, w = (a + 2) % 3;
+				for (su = 0; su < 2; su++)
+					for (sw = 0; sw < 2; sw++) {
+						double p0[3], p1[3], nA[3] = { 0, 0, 0 }, tA[3] = { 0, 0, 0 };
+						p0[a] = o->lo[a]; p1[a] = o->hi[a];
+						p0[u] = p1[u] = su ? o->hi[u] : o->lo[u];
+						p0[w] = p1[w] = sw ? o->hi[w] : o->lo[w];
+						nA[u] = su ? 1.0 : -1.0;        /* 面 A = u 方向の面 */
+						tA[w] = sw ? -1.0 : 1.0;        /* 面 A の内側 (w の反対側) へ */
+						if (!edge_clip(g, p0, p1)) { g->nedge_wall++; continue; }
+						if (add_edge(g, n, p0, p1, nA, tA, 0.5 * GA_PI, &cap)) goto oom;
+					}
+			}
+		}
+		else {   /* GA_SOLID_POLY : 隣り合う 2 面が共有する辺 */
+			int f, k, h, q, scale_ok;
+			double sc = 0.0;
+			npoly++;
+			for (k = 0; k < 3; k++) {
+				double s = o->hi[k] - o->lo[k];
+				if (s > sc) sc = s;
+			}
+			scale_ok = (sc > 0.0);
+			for (f = 0; f < o->nface; f++) {
+				if (o->fnv[f] < 3) continue;
+				for (k = 0; k < o->fnv[f]; k++) {
+					const double *va = o->fv[f][k];
+					const double *vb = o->fv[f][(k + 1) % o->fnv[f]];
+					for (h = f + 1; h < o->nface; h++) {
+						int ia = -1, ib = -1;
+						if (o->fnv[h] < 3) continue;
+						for (q = 0; q < o->fnv[h]; q++) {
+							const double *vq = o->fv[h][q];
+							double da = fabs(vq[0] - va[0]) + fabs(vq[1] - va[1]) + fabs(vq[2] - va[2]);
+							double db = fabs(vq[0] - vb[0]) + fabs(vq[1] - vb[1]) + fabs(vq[2] - vb[2]);
+							if (scale_ok && da < 1e-9 * sc) ia = q;
+							if (scale_ok && db < 1e-9 * sc) ib = q;
+						}
+						if (ia >= 0 && ib >= 0) {
+							double e[3], tA[3], c[3], pa[3], pb[3], cn, psi;
+							int j;
+							cn = dot3(o->fn[f], o->fn[h]);
+							if (cn > 1.0) cn = 1.0;
+							if (cn < -1.0) cn = -1.0;
+							psi = acos(cn);
+							if (psi < 1e-6) break;          /* 同一平面 — 稜線ではない */
+							e[0] = vb[0] - va[0]; e[1] = vb[1] - va[1]; e[2] = vb[2] - va[2];
+							if (!unit3(e)) break;
+							cross3(o->fn[f], e, tA);        /* 面 f の面内で稜線に直交 */
+							unit3(tA);
+							/* 面 f の重心の側を向ける */
+							c[0] = c[1] = c[2] = 0.0;
+							for (j = 0; j < o->fnv[f]; j++) {
+								c[0] += o->fv[f][j][0]; c[1] += o->fv[f][j][1];
+								c[2] += o->fv[f][j][2];
+							}
+							c[0] = c[0] / o->fnv[f] - va[0];
+							c[1] = c[1] / o->fnv[f] - va[1];
+							c[2] = c[2] / o->fnv[f] - va[2];
+							if (dot3(c, tA) < 0.0) { tA[0] = -tA[0]; tA[1] = -tA[1]; tA[2] = -tA[2]; }
+							memcpy(pa, va, sizeof(pa)); memcpy(pb, vb, sizeof(pb));
+							if (!edge_clip(g, pa, pb)) { g->nedge_wall++; break; }
+							if (add_edge(g, n, pa, pb, o->fn[f], tA, psi, &cap)) goto oom;
+							break;
+						}
+					}
+				}
+			}
+		}
+		if (g->nedge > before && o->has_mat) {
+			int b;
+			for (b = 0; b < GA_NBAND; b++)
+				if (o->mat_alpha[b] > 0.0) { nmat++; break; }
+		}
+	}
+	ga_log(g, "diffraction: first-order edge diffraction (Biot-Tolstoy-Medwin, "
+	       "rigid wedges) on %d edges (%d box, %d polyhedron obstacles); "
+	       "%d edges on or outside the room walls skipped (90-degree fluid "
+	       "wedge, no diffraction)", g->nedge, nbox, npoly, g->nedge_wall);
+	if (ncurved > 0)
+		ga_log(g, "warning: diffraction: %d curved obstacle(s) have no "
+		       "straight edges and do not diffract (their shadow stays "
+		       "geometric)", ncurved);
+	if (nmat > 0)
+		ga_log(g, "warning: diffraction: %d obstacle(s) have an absorbing "
+		       "material, but edge diffraction is computed for rigid faces",
+		       nmat);
+	ga_log(g, "diffraction: order %d, also via one specular reflection on a room "
+	       "wall before and/or after the edge(s) (image source / image "
+	       "receiver); reflections on obstacle faces around the edges are not "
+	       "included", g->diffraction_order);
+	if (g->diffraction_order >= 2)
+		ga_log(g, "diffraction: second order covers edge pairs joined by a face of "
+		       "the same obstacle (over / around a screen or box); diffraction "
+		       "between different obstacles and third or higher order are not "
+		       "included");
+	else
+		ga_log(g, "diffraction: edge-edge (second-order) paths are not included "
+		       "(set acoustic.ga.diffraction_order = 2)");
+	return 0;
+oom:
+	ga_err(g, "out of memory (diffraction edges)");
+	return 1;
+}
+
+/* 点 P の稜線ローカル座標 : z (稜線方向)、r (稜線からの距離)、theta (面 A から
+ * 流体側に測った角 0..2pi) */
+static void edge_local(const ga_edge_t *e, const double P[3], double *z,
+                       double *r, double *th)
+{
+	double d[3], q[3], x, y, a;
+	d[0] = P[0] - e->p0[0]; d[1] = P[1] - e->p0[1]; d[2] = P[2] - e->p0[2];
+	*z = dot3(d, e->e);
+	q[0] = d[0] - *z * e->e[0]; q[1] = d[1] - *z * e->e[1]; q[2] = d[2] - *z * e->e[2];
+	*r = sqrt(dot3(q, q));
+	x = dot3(q, e->tA);
+	y = dot3(q, e->nA);
+	a = atan2(y, x);
+	if (a < 0.0) a += 2.0 * GA_PI;
+	*th = a;
+}
+
+/* 1 刻みの寄与を広帯域の作業列へ 3 次ラグランジュで置く */
+static void dif_put(ga_t *g, double t, double v, int *nlo, int *nhi)
+{
+	double x = t * (double)GA_FS, n0d = floor(x), D, h[4];
+	int n0, k;
+	if (!(x >= 0.0) || x >= (double)g->nsamples) return;
+	D = 1.0 + (x - n0d);
+	n0 = (int)n0d;
+	h[0] = (D - 1.0) * (D - 2.0) * (D - 3.0) / (-6.0);
+	h[1] = (D - 0.0) * (D - 2.0) * (D - 3.0) / (2.0);
+	h[2] = (D - 0.0) * (D - 1.0) * (D - 3.0) / (-2.0);
+	h[3] = (D - 0.0) * (D - 1.0) * (D - 2.0) / (6.0);
+	for (k = 0; k < 4; k++) {
+		int idx = n0 - 1 + k;
+		if (idx < 0 || idx >= g->nsamples) continue;
+		g->dif[idx] += v * h[k];
+		if (idx < *nlo) *nlo = idx;
+		if (idx > *nhi) *nhi = idx;
+	}
+}
+
+/* 楔 1 つの角度だけで決まる定数 (稜線に沿った積分の外で 1 回計算する) */
+typedef struct {
+	double nu;
+	double sn[4];     /* sin(phi) */
+	double ds[4];     /* 2 sin^2(phi/2) = 1 - cos(phi) */
+	double eps;       /* 山の幅 (eta の単位) = min 2|sin(phi/2)| / nu */
+} wedge_t;
+
+static void wedge_set(wedge_t *w, double nu, double thS, double thR)
+{
+	int s1, s2, k = 0;
+	w->nu = nu;
+	w->eps = 1e30;
+	for (s1 = -1; s1 <= 1; s1 += 2)
+		for (s2 = -1; s2 <= 1; s2 += 2) {
+			double phi = nu * (GA_PI + s1 * thS + s2 * thR);
+			double sp = sin(0.5 * phi);
+			w->sn[k] = sin(phi);
+			w->ds[k] = 2.0 * sp * sp;
+			if (2.0 * fabs(sp) / nu < w->eps) w->eps = 2.0 * fabs(sp) / nu;
+			k++;
+		}
+}
+
+/* 稜線上の点 z での beta。両端までの距離 m, l も返す。 */
+static double wedge_beta(const wedge_t *w, double z, double zS, double rS,
+                         double zR, double rR, double *m, double *l)
+{
+	double A = z - zS, B = z - zR, ml, P, num, x, eta, sh, beta = 0.0;
+	int k;
+	*m = sqrt(rS * rS + A * A);
+	*l = sqrt(rR * rR + B * B);
+	ml = *m * *l;
+	P = rS * rR - A * B;
+	if (P > 0.0) {
+		double q = rS * B + rR * A;
+		num = q * q / (ml + P);
+	}
+	else num = ml - P;
+	x = num / (rS * rR);
+	eta = log1p(x + sqrt(x * (x + 2.0)));
+	sh = sinh(0.5 * w->nu * eta);
+	for (k = 0; k < 4; k++) {
+		double den = 2.0 * sh * sh + w->ds[k];
+		if (den > 0.0) beta += w->sn[k] / den;
+	}
+	return beta;
+}
+
+/* 稜線上の点 z を通る 1 次の経路の被積分関数 -nu/(16 pi^2) beta/(m l)。
+ * m + l も返す。 */
+static double btm_kernel(const wedge_t *w, double z, double zS, double rS,
+                         double zR, double rR, double *path)
+{
+	double m, l, beta = wedge_beta(w, z, zS, rS, zR, rR, &m, &l);
+	*path = m + l;
+	return -w->nu / (16.0 * GA_PI * GA_PI) * beta / (m * l);
+}
+
+/* 回折経路の端の「変種」: 実の音源 (受音点) か、室の壁 w による鏡像。
+ * 鏡像は「その壁で 1 回鏡面反射してから稜線へ向かう (稜線から来て 1 回反射して
+ * 受音点に届く)」経路を表す (室の壁は直方体の 6 面なので、室内の 2 点を結ぶ
+ * 展開直線の反射点は必ずその壁の矩形の内側に落ちる)。 */
+typedef struct {
+	double p[3];      /* 実の点 (wall < 0) または鏡像 */
+	double real[3];   /* 実の点 */
+	int    wall;      /* -1 = 反射なし / GA_XM.. = 反射する室の壁 */
+} dif_end_t;
+
+static void wall_plane(const ga_t *g, int w, int *axis, double *coord)
+{
+	*axis = w / 2;
+	*coord = (w == GA_XM) ? g->x0 : (w == GA_XP) ? g->x1 :
+	         (w == GA_YM) ? g->y0 : (w == GA_YP) ? g->y1 :
+	         (w == GA_ZM) ? g->z0 : g->z1;
+}
+
+/* 稜線上の点 Z と端 v を結ぶ実経路が遮られないか。鏡像なら展開直線と壁の
+ * 交点 X を求め、実の区間 (実の点 -> X) と (X -> Z) を調べる。実の点側の
+ * 区間は自分の障害物にも遮られうる (壁と障害物の間を通る経路) ので全障害物、
+ * Z に接する区間は自分の凸形状を除く (楔の流体側からの経路は遮られない)。 */
+static int end_visible(const ga_t *g, const ga_edge_t *e, const double Z[3],
+                       const dif_end_t *v)
+{
+	double X[3], t;
+	int a;
+	double c;
+	if (v->wall < 0) return !ga_seg_blocked(g, v->real, Z, e->geom);
+	wall_plane(g, v->wall, &a, &c);
+	if (fabs(Z[a] - v->p[a]) < 1e-15) return 0;
+	t = (c - v->p[a]) / (Z[a] - v->p[a]);
+	if (!(t > 0.0 && t < 1.0)) return 0;
+	X[0] = v->p[0] + t * (Z[0] - v->p[0]);
+	X[1] = v->p[1] + t * (Z[1] - v->p[1]);
+	X[2] = v->p[2] + t * (Z[2] - v->p[2]);
+	X[a] = c;
+	return !ga_seg_blocked(g, v->real, X, -1) && !ga_seg_blocked(g, X, Z, e->geom);
+}
+
+/* 稜線 e の点 Z が他の障害物の内側に埋まっていないか */
+static int edge_open(const ga_t *g, const ga_edge_t *e, const double Z[3])
+{
+	int n;
+	for (n = 0; n < g->ngeom; n++) {
+		if (n == e->geom || !g->geom[n].ok) continue;
+		if (ga_solid_inside(&g->geom[n], Z[0], Z[1], Z[2])) return 0;
+	}
+	return 1;
+}
+
+/* 稜線上の点 z が音源・受音点の双方から見えるか (他の障害物による遮蔽と、
+ * 点そのものが他の障害物の内側に埋まっていないか) */
+static int edge_point_visible(const ga_t *g, const ga_edge_t *e, double z,
+                              const dif_end_t *S, const dif_end_t *R)
+{
+	double Z[3];
+	Z[0] = e->p0[0] + z * e->e[0];
+	Z[1] = e->p0[1] + z * e->e[1];
+	Z[2] = e->p0[2] + z * e->e[2];
+	return edge_open(g, e, Z) && end_visible(g, e, Z, S) && end_visible(g, e, Z, R);
+}
+
+/* 鏡面反射 1 回のバンド別係数 (鏡像法と同じ : 反射係数 x sqrt(1 - s_b))。
+ * 入射角は見かけの頂点 Z を通る展開直線で評価する。 */
+static void end_factor(const ga_t *g, const dif_end_t *v, const double Z[3],
+                       double *fac)
+{
+	int b;
+	if (v->wall < 0) {
+		for (b = 0; b < GA_NBAND; b++) fac[b] = 1.0;
+		return;
+	}
+	{
+		const ga_surf_t *s = &g->surf[v->wall];
+		double d[3], l, ct;
+		d[0] = Z[0] - v->p[0]; d[1] = Z[1] - v->p[1]; d[2] = Z[2] - v->p[2];
+		l = sqrt(dot3(d, d));
+		ct = (l > 0.0) ? fabs(d[v->wall / 2]) / l : 1.0;
+		for (b = 0; b < GA_NBAND; b++)
+			fac[b] = ga_surf_refl(g, s, b, ct) * sqrt(1.0 - s->scatter[b]);
+	}
+}
+
+/* 壁 w での鏡面反射が残るか (吸音 100 % / 完全拡散でない) */
+static int wall_live(const ga_t *g, int w)
+{
+	const ga_surf_t *s = &g->surf[w];
+	int b;
+	for (b = 0; b < GA_NBAND; b++)
+		if ((g->angle_dep || s->refl[b] != 0.0) && s->scatter[b] < 1.0) return 1;
+	return 0;
+}
+
+/* 端の変種の一覧 : 実の点 + 鏡面反射が 0 でない室の壁ごとの鏡像 */
+static int make_ends(const ga_t *g, const double P[3], dif_end_t *out)
+{
+	int n = 0, w;
+	memcpy(out[n].p, P, sizeof(out[n].p));
+	memcpy(out[n].real, P, sizeof(out[n].real));
+	out[n].wall = -1;
+	n++;
+	for (w = 0; w < GA_NWALL; w++) {
+		int a;
+		double c;
+		if (!wall_live(g, w)) continue;
+		wall_plane(g, w, &a, &c);
+		memcpy(out[n].p, P, sizeof(out[n].p));
+		memcpy(out[n].real, P, sizeof(out[n].real));
+		out[n].p[a] = 2.0 * c - P[a];
+		out[n].wall = w;
+		n++;
+	}
+	return n;
+}
+
+/* 稜線 e の 1 本の経路族 (端の変種 Sv -> 稜線 -> Rv) を作業列に積分する。
+ * 何か置いたら 1。見かけの頂点の位置を *zc に返す。 */
+static int dif_integrate(ga_t *g, const ga_edge_t *e, const dif_end_t *Sv,
+                         const dif_end_t *Rv, double sdelay, int *nlo, int *nhi,
+                         double *zc)
+{
+	const double du = GA_C0 / (8.0 * GA_FS);        /* 2 du = c dt / 4 (1 刻みの経路長の変化の上限) */
+	double zS, rS, thS, zR, rR, thR, z0;
+	wedge_t wg;
+	int side, any = 0;
+
+	edge_local(e, Sv->p, &zS, &rS, &thS);
+	edge_local(e, Rv->p, &zR, &rR, &thR);
+	if (rS < 1e-9 || rR < 1e-9) return 0;
+	/* 楔の流体側 [0, theta_w] にいない (形状の裏側) — 稜線が見えない */
+	if (thS > e->thw + 1e-12 || thR > e->thw + 1e-12) return 0;
+	if (thS > e->thw) thS = e->thw;
+	if (thR > e->thw) thR = e->thw;
+	wedge_set(&wg, e->nu, thS, thR);
+	z0 = (zS * rR + zR * rS) / (rS + rR);           /* m + l が最小の点 */
+	*zc = (z0 < 0.0) ? 0.0 : (z0 > e->len) ? e->len : z0;
+
+	for (side = -1; side <= 1; side += 2) {
+		/* u = |z - z0| の範囲 [ua, ub] (稜線 [0, len] のうち z0 のこちら側) */
+		double ua, ub, u;
+		if (side < 0) {
+			if (z0 <= 0.0) continue;
+			ua = (z0 > e->len) ? z0 - e->len : 0.0;
+			ub = z0;
+		}
+		else {
+			if (z0 >= e->len) continue;
+			ua = (z0 < 0.0) ? -z0 : 0.0;
+			ub = e->len - z0;
+		}
+		if (ub <= ua) continue;
+		/* 適応刻み : 頂点からの距離に比例して伸びる (幾何級数 — 頂点の近くの
+		 * 鋭い山を解像する) が、1 刻みの経路時間の変化は時間刻みの 1/4 以下 */
+		u = ua;
+		if (ua == 0.0) {
+			/* 最初の刻み [0, umin] */
+			double umin = GA_DIF_UMIN * e->len, um, z, path, v;
+			if (umin > ub) umin = ub;
+			um = 0.5 * umin; z = z0 + side * um;
+			v = btm_kernel(&wg, z, zS, rS, zR, rR, &path);
+			if (edge_point_visible(g, e, z, Sv, Rv)) {
+				dif_put(g, sdelay + path / GA_C0, v * umin, nlo, nhi);
+				any = 1;
+			}
+			u = umin;
+		}
+		while (u < ub) {
+			double z = z0 + side * u, A = z - zS, B = z - zR, dp, h, un, um, path, v;
+			/* |d(m+l)/dz| = |A/m + B/l| (経路時間の変化率 x c) */
+			dp = fabs(A / sqrt(rS * rS + A * A) + B / sqrt(rR * rR + B * B));
+			h = GA_DIF_GROW * u;
+			if (dp * h > 2.0 * du) h = 2.0 * du / dp;   /* 2 du = c dt / 4 */
+			un = (u + h < ub) ? u + h : ub;
+			um = 0.5 * (u + un);
+			z = z0 + side * um;
+			v = btm_kernel(&wg, z, zS, rS, zR, rR, &path);
+			if (sdelay + path / GA_C0 < g->duration &&
+			    edge_point_visible(g, e, z, Sv, Rv)) {
+				dif_put(g, sdelay + path / GA_C0, v * (un - u), nlo, nhi);
+				any = 1;
+			}
+			u = un;
+		}
+	}
+	return any;
+}
+
+static void edge_point(const ga_edge_t *e, double z, double Z[3])
+{
+	Z[0] = e->p0[0] + z * e->e[0];
+	Z[1] = e->p0[1] + z * e->e[1];
+	Z[2] = e->p0[2] + z * e->e[2];
+}
+
+/* ── 2 次回折 (稜線 -> 面に沿って -> 稜線) ─────────────────────────── */
+
+/* 稜線 o の点 s (始点からの距離) を稜線 e のローカル座標で表した 1 次式
+ * z = z0 + dz s, r = r0 + dr s。o が e の面 (theta = 0 か theta_w) の上にある
+ * ときだけ 1 を返し、その角を *th に入れる。 */
+typedef struct { double z0, dz, r0, dr; } dif_line_t;
+
+static int edge_on_face(const ga_edge_t *e, const ga_edge_t *o, dif_line_t *ln,
+                        double *th)
+{
+	double z[2], r[2], t, P[3];
+	const double tol = 1e-7;
+	int k, seen = 0;
+	*th = -1.0;
+	for (k = 0; k < 2; k++) {
+		double f;
+		edge_point(o, k ? o->len : 0.0, P);
+		edge_local(e, P, &z[k], &r[k], &t);
+		if (r[k] < 1e-9) { r[k] = 0.0; continue; }     /* 共有する頂点 */
+		if (t < tol || t > 2.0 * GA_PI - tol) f = 0.0;
+		else if (fabs(t - e->thw) < tol) f = e->thw;
+		else return 0;
+		if (seen && f != *th) return 0;
+		*th = f;
+		seen = 1;
+	}
+	if (!seen) return 0;                               /* 同じ直線上 */
+	ln->z0 = z[0]; ln->dz = (z[1] - z[0]) / o->len;
+	ln->r0 = r[0]; ln->dr = (r[1] - r[0]) / o->len;
+	return 1;
+}
+
+/* 刻みを細かくする中心 (位置 c のまわりの幅 w)。刻み = GROW2 x sqrt(w^2 + 距離^2)
+ * の最小値 */
+typedef struct { double c[6], w[6]; int n; } dif_grid_t;
+
+static void grid_add(dif_grid_t *q, double c, double w, double wmin)
+{
+	q->c[q->n] = c;
+	q->w[q->n] = (w > wmin) ? w : wmin;
+	q->n++;
+}
+
+static double grid_step(const dif_grid_t *q, double x)
+{
+	double h2 = 1e30;
+	int k;
+	for (k = 0; k < q->n; k++) {
+		double d = x - q->c[k], v = q->w[k] * q->w[k] + d * d;
+		if (v < h2) h2 = v;
+	}
+	return GA_DIF2_GROW * sqrt(h2);
+}
+
+static double clamp01(double x, double len)
+{
+	return (x < 0.0) ? 0.0 : (x > len) ? len : x;
+}
+
+/* 幅 hi >= lo の 2 つの箱の畳み込み (面積 1 の台形) の累積分布 */
+static double trap_cdf(double x, double hi, double lo)
+{
+	double half = 0.5 * (hi + lo), top = 0.5 * (hi - lo), d = fabs(x), c;
+	if (d >= half) c = 0.5;
+	else if (d <= top) c = d / hi;
+	else c = 0.5 - 0.5 * (half - d) * (half - d) / (hi * lo);
+	return (x < 0.0) ? 0.5 - c : 0.5 + c;
+}
+
+/* 1 マス (h1 x h2) の寄与 v を時刻 t のまわりに配る。経路時間はマスの中で
+ * ほぼ 1 次式なので、到達時刻の分布は幅 a, b (各方向の変化量) の 2 つの箱の
+ * 畳み込み = 台形になり、隣のマスの台形と隙間なくつながる。さらに大きい方の
+ * 幅の箱で均して隣と重ね、マスごとの値の段差が高域の雑音になるのを防ぐ
+ * (どれも対称で面積 1 なので、総和と平均到達時刻は変わらない)。 */
+static void dif_spread(ga_t *g, double t, double a, double b, double v,
+                       int *nlo, int *nhi)
+{
+	double hi = (a > b) ? a : b, lo = (a > b) ? b : a;
+	double half = hi + 0.5 * lo, wid = 2.0 * half * GA_FS, sum = 0.0;
+	int n, k, pass;
+	if (wid < 0.7) { dif_put(g, t, v, nlo, nhi); return; }
+	n = (int)ceil((wid > 24.0) ? wid : 3.0 * wid);
+	for (pass = 0; pass < 2; pass++)
+		for (k = 0; k < n; k++) {
+			double d = half * (2.0 * (k + 0.5) / n - 1.0);
+			double w = trap_cdf(d + 0.5 * hi, hi, lo) - trap_cdf(d - 0.5 * hi, hi, lo);
+			if (pass == 0) sum += w;
+			else dif_put(g, t + d, v * w / sum, nlo, nhi);
+		}
+}
+
+/* 稜線を壁 w で鏡映する (位置・方向・角度の基準をすべて鏡映するので、鏡映した
+ * 点のローカル座標は元の点の元の稜線に対する座標と同じ) */
+static void edge_mirror(const ga_t *g, const ga_edge_t *e, int w, ga_edge_t *o)
+{
+	int a;
+	double c;
+	wall_plane(g, w, &a, &c);
+	*o = *e;
+	o->p0[a] = 2.0 * c - e->p0[a];
+	o->e[a] = -e->e[a];
+	o->nA[a] = -e->nA[a];
+	o->tA[a] = -e->tA[a];
+}
+
+/* 2 本の稜線の間の区間 Z1 -> Z2 が通るか。mid >= 0 なら壁 mid で 1 回反射する :
+ * 面に沿った波なので、反射点 X もその障害物の面の上 (壁に接した縁) に
+ * なければならない。面の上に載った別の障害物は区間と底面を共有するだけなので、
+ * 区間を面から法線 nf の向きに僅かに浮かせて調べる (浮かせないと素通りする)。 */
+static int mid_visible(const ga_t *g, const ga_edge_t *e, int mid, const double nf[3],
+                       const double Y1[3], const double Y2[3])
+{
+	double Z1[3], Z2[3];
+	const ga_geom_t *o = &g->geom[e->geom];
+	double X[3], q[3], c, d1, d2, t;
+	int a, k;
+	for (k = 0; k < 3; k++) {
+		Z1[k] = Y1[k] + GA_DIF_LIFT * nf[k];
+		Z2[k] = Y2[k] + GA_DIF_LIFT * nf[k];
+	}
+	if (mid < 0) return !ga_seg_blocked(g, Z1, Z2, e->geom);
+	wall_plane(g, mid, &a, &c);
+	d1 = fabs(Z1[a] - c); d2 = fabs(Z2[a] - c);
+	if (d1 + d2 < 1e-12) return 0;
+	t = d1 / (d1 + d2);
+	for (k = 0; k < 3; k++) X[k] = Z1[k] + t * (Z2[k] - Z1[k]);
+	X[a] = c;
+	for (k = 0; k < 3; k++)        /* 境界の丸めを避けて僅かに内側で判定 */
+		q[k] = X[k] - 2.0 * GA_DIF_LIFT * nf[k]
+		     + 1e-6 * (0.5 * (o->lo[k] + o->hi[k]) - X[k]);
+	return ga_solid_inside(o, q[0], q[1], q[2]) &&
+	       !ga_seg_blocked(g, Z1, X, e->geom) && !ga_seg_blocked(g, X, Z2, e->geom);
+}
+
+/* 経路 Sv -> 稜線 e1 -> (壁 mid で反射 ->) 稜線 e2 -> Rv を作業列に積分する。何か置いたら 1。
+ * 最短経路の通過点を *z1c, *z2c に返す。mid >= 0 (床に立てた衝立の側面を回る
+ * 経路など) では e2 と受音点側を壁で鏡映して展開する : e2 と Rv の関係は
+ * 変わらず、e1 と e2 の位置関係だけが変わる。
+ *   h = (1/2) nu1 nu2 / (64 pi^3) int int beta1 beta2 / (m1 m2 m3)
+ *                                  delta(t - (m1 + m2 + m3)/c) dz1 dz2
+ * (1 次の核 -nu/(4 pi) beta/(m l) を 2 回掛け、振幅規約の 1/(4 pi) を掛ける)。
+ * 1/2 は、e1 から e2 へ剛な面に沿って伝わる波が面での反射を既に含む
+ * (圧力が 2 倍) ので、e2 への入射波としては半分になるため。 */
+static int dif_integrate2(ga_t *g, const ga_edge_t *e1, const ga_edge_t *e2, int mid,
+                          const dif_end_t *Sv, const dif_end_t *Rv, double sdelay,
+                          int *nlo, int *nhi, double *z1c, double *z2c)
+{
+	const double coef = 0.5 * e1->nu * e2->nu / (64.0 * GA_PI * GA_PI * GA_PI);
+	ga_edge_t em;            /* 展開した e2 */
+	dif_line_t o2, o1;       /* o2 : e2 の点を e1 の座標で、o1 : e1 の点を e2 の座標で */
+	double zS, rS, thS, zR, rR, thR, th12, th21, a1, a2, x, nf[3];
+	wedge_t wa, wb;
+	dif_grid_t out;
+	int k, any = 0;
+
+	em = *e2;
+	if (mid >= 0) edge_mirror(g, e2, mid, &em);
+	edge_local(e1, Sv->p, &zS, &rS, &thS);
+	edge_local(e2, Rv->p, &zR, &rR, &thR);
+	if (rS < 1e-9 || rR < 1e-9) return 0;
+	if (thS > e1->thw + 1e-12 || thR > e2->thw + 1e-12) return 0;
+	if (!edge_on_face(e1, &em, &o2, &th12) || !edge_on_face(&em, e1, &o1, &th21))
+		return 0;
+	if (thS > e1->thw) thS = e1->thw;
+	if (thR > e2->thw) thR = e2->thw;
+	/* e1 と e2 をつなぐ面の外向き法線 (e1 の面 A か、theta_w 側の面 B) */
+	for (k = 0; k < 3; k++)
+		nf[k] = (th12 == 0.0) ? e1->nA[k]
+		      : sin(e1->thw) * e1->tA[k] - cos(e1->thw) * e1->nA[k];
+	wedge_set(&wa, e1->nu, thS, th12);
+	wedge_set(&wb, e2->nu, th21, thR);
+	/* 影の境界に近い (山が鋭い) 方の端を内側の積分に置く : 内側の山の上では
+	 * 経路長が z2 について極小で、z1 方向の変化量がそのまま時間幅になる。
+	 * 応答は端の入れ替えについて対称 (相反性) なので、入れ替えて計算する */
+	if (wa.eps < wb.eps)
+		return dif_integrate2(g, e2, e1, mid, Rv, Sv, sdelay, nlo, nhi, z2c, z1c);
+
+	/* 最短経路 (経路長は (z1, z2) の凸関数 — 交互に最小化) */
+	a1 = 0.5 * e1->len; a2 = 0.5 * e2->len;
+	for (k = 0; k < 500; k++) {
+		double z = o2.z0 + o2.dz * a2, r = o2.r0 + o2.dr * a2, n1, n2;
+		n1 = clamp01((zS * r + z * rS) / (rS + r), e1->len);
+		z = o1.z0 + o1.dz * n1; r = o1.r0 + o1.dr * n1;
+		n2 = clamp01((z * rR + zR * r) / (rR + r), e2->len);
+		if (fabs(n1 - a1) + fabs(n2 - a2) < 1e-12) { a1 = n1; a2 = n2; break; }
+		a1 = n1; a2 = n2;
+	}
+	*z1c = a1; *z2c = a2;
+
+	/* 外側 (z1) の刻み : 最短経路の点 (2 本の山が交わる)、音源の足、e2 の両端 */
+	out.n = 0;
+	{
+		double rE = o2.r0 + o2.dr * a2, rF = o1.r0 + o1.dr * a1, w1, w2;
+		w1 = wa.eps * rS * rE / (rS + rE + 1e-300);
+		w2 = wb.eps * rF * rR / (rF + rR);
+		grid_add(&out, a1, (w1 < w2) ? w1 : w2, GA_DIF2_WMIN);
+		grid_add(&out, zS, rS, GA_DIF2_WMIN);
+		grid_add(&out, o2.z0, o2.r0, 1e-3);
+		grid_add(&out, o2.z0 + o2.dz * e2->len, o2.r0 + o2.dr * e2->len, 1e-3);
+	}
+	for (x = 0.0; e1->len - x > 1e-12; ) {
+		double h1 = grid_step(&out, x), z1, zF, rF, Z1[3], y, m1p;
+		dif_grid_t in;
+		if (x + h1 > e1->len) h1 = e1->len - x;
+		z1 = x + 0.5 * h1;
+		x += h1;
+		edge_point(e1, z1, Z1);
+		if (!edge_open(g, e1, Z1) || !end_visible(g, e1, Z1, Sv)) continue;
+		zF = o1.z0 + o1.dz * z1; rF = o1.r0 + o1.dr * z1;
+		if (rF < 1e-12) continue;
+		m1p = (z1 - zS) / sqrt(rS * rS + (z1 - zS) * (z1 - zS));
+		/* 内側 (z2) の刻み : beta2 の山、beta1 の山、z1 と受音点の足 */
+		in.n = 0;
+		grid_add(&in, (zF * rR + zR * rF) / (rF + rR),
+		         wb.eps * rF * rR / (rF + rR), GA_DIF2_WMIN);
+		{
+			double den = rS * o2.dz - o2.dr * (z1 - zS);
+			if (fabs(den) > 1e-12) {
+				double c = (rS * (z1 - o2.z0) + o2.r0 * (z1 - zS)) / den;
+				double rE = o2.r0 + o2.dr * c;
+				if (rE > 0.0) grid_add(&in, c, wa.eps * rS * rE / fabs(den), GA_DIF2_WMIN);
+			}
+		}
+		grid_add(&in, zF, rF, GA_DIF2_WMIN);
+		grid_add(&in, zR, rR, GA_DIF2_WMIN);
+		for (y = 0.0; e2->len - y > 1e-12; ) {
+			double h2 = grid_step(&in, y), Z2[3], z2, zE, rE;
+			double m1, m2, m2b, m3, b1, b2, t;
+			if (y + h2 > e2->len) h2 = e2->len - y;
+			z2 = y + 0.5 * h2;
+			y += h2;
+			zE = o2.z0 + o2.dz * z2; rE = o2.r0 + o2.dr * z2;
+			if (rE < 1e-12) continue;
+			edge_point(e2, z2, Z2);
+			if (!edge_open(g, e2, Z2) || !end_visible(g, e2, Z2, Rv) ||
+			    !mid_visible(g, e1, mid, nf, Z1, Z2))
+				continue;
+			b1 = wedge_beta(&wa, z1, zS, rS, zE, rE, &m1, &m2);
+			b2 = wedge_beta(&wb, z2, zF, rF, zR, rR, &m2b, &m3);
+			t = sdelay + (m1 + m2 + m3) / GA_C0;
+			if (t >= g->duration) continue;
+			/* 経路時間の z1, z2 方向の変化量 (マスの幅ぶん) */
+			dif_spread(g, t, fabs(m1p + (z1 - zE) / m2) * h1 / GA_C0,
+			           fabs((z2 - zF) / m2 + (z2 - zR) / m3) * h2 / GA_C0,
+			           coef * b1 * b2 / (m1 * m2 * m3) * h1 * h2, nlo, nhi);
+			any = 1;
+		}
+	}
+	return any;
+}
+
+/* 作業列 dif[nlo..nhi] を band[] へ足して消す。バンド別の係数は最短経路の
+ * 通過点 (Z1 = 音源側、Z2 = 受音点側の稜線の点) と展開した経路長 L で評価する :
+ * 音源ゲイン・空気吸収・壁での鏡面反射・音源の指向性 (実の音源から最初の点 —
+ * 反射点か稜線 — への方向) */
+static void dif_flush(ga_t *g, int si, double *band, const dif_end_t *Sv,
+                      const dif_end_t *Rv, const double Z1[3], const double Z2[3],
+                      int mid, int nlo, int nhi)
+{
+	const double *sdir = NULL, *saim = NULL;
+	double amp[GA_NBAND], fS[GA_NBAND], fR[GA_NBAND], fM[GA_NBAND];
+	double dS[3], dR[3], d12[3], L, ce = 1.0;
+	int b, nn;
+	if (g->srcdir) {
+		const double *a = g->srcdir + (size_t)si * GA_NBAND;
+		for (b = 0; b < GA_NBAND; b++)
+			if (a[b] < 1.0) { sdir = a; saim = g->srcaim + 3 * si; break; }
+	}
+	dS[0] = Z1[0] - Sv->p[0]; dS[1] = Z1[1] - Sv->p[1]; dS[2] = Z1[2] - Sv->p[2];
+	dR[0] = Rv->p[0] - Z2[0]; dR[1] = Rv->p[1] - Z2[1]; dR[2] = Rv->p[2] - Z2[2];
+	L = sqrt(dot3(dS, dS)) + sqrt(dot3(dR, dR));
+	{       /* 稜線の間 (1 次なら Z1 = Z2 で 0)。壁 mid で反射するなら展開した長さ */
+		dif_end_t m;
+		memcpy(m.p, Z1, sizeof(m.p));
+		m.wall = mid;
+		if (mid >= 0) {
+			int a;
+			double c;
+			wall_plane(g, mid, &a, &c);
+			m.p[a] = 2.0 * c - Z1[a];
+		}
+		d12[0] = Z2[0] - m.p[0]; d12[1] = Z2[1] - m.p[1]; d12[2] = Z2[2] - m.p[2];
+		L += sqrt(dot3(d12, d12));
+		end_factor(g, &m, Z2, fM);
+	}
+	if (sdir) {
+		double d0[3], l0;
+		memcpy(d0, dS, sizeof(d0));
+		if (Sv->wall >= 0) {     /* 鏡像 : 最初の区間は鏡映した方向 */
+			int a = Sv->wall / 2;
+			d0[a] = -d0[a];
+		}
+		l0 = sqrt(dot3(d0, d0));
+		if (l0 > 0.0) ce = dot3(d0, saim) / l0;
+	}
+	end_factor(g, Sv, Z1, fS);
+	end_factor(g, Rv, Z2, fR);
+	for (b = 0; b < GA_NBAND; b++) {
+		amp[b] = g->srcgain[si] * fS[b] * fR[b] * fM[b]
+		       * pow(10.0, -g->air_db_m[b] * L / 20.0);
+		if (sdir) amp[b] *= sdir[b] + (1.0 - sdir[b]) * ce;
+	}
+	for (nn = nlo; nn <= nhi; nn++) {
+		const double v = g->dif[nn];
+		if (v != 0.0)
+			for (b = 0; b < GA_NBAND; b++)
+				band[(size_t)b * g->nsamples + nn] += amp[b] * v;
+		g->dif[nn] = 0.0;
+	}
+}
+
+/* 稜線の間の反射に使う壁 : 障害物が接していて、鏡面反射が残るもの */
+static int mid_wall_live(const ga_t *g, int geom, int w)
+{
+	const ga_geom_t *o = &g->geom[geom];
+	int a;
+	double c;
+	wall_plane(g, w, &a, &c);
+	if ((w & 1) ? (o->hi[a] < c - GA_DIF_WALLEPS) : (o->lo[a] > c + GA_DIF_WALLEPS))
+		return 0;
+	return wall_live(g, w);
+}
+
+/* 音源 si -> 受音点 ri の回折 (1 次、diffraction_order = 2 なら 2 次も。
+ * 反射を含む経路も) を band[] へ置く */
+int ga_diffraction(ga_t *g, int ri, int si, double *band)
+{
+	const double S[3] = { g->feedpos[3 * si + 0], g->feedpos[3 * si + 1],
+	                      g->feedpos[3 * si + 2] };
+	const double R[3] = { g->recv[ri].x, g->recv[ri].y, g->recv[ri].z };
+	const double sdelay = g->srcdelay[si];
+	dif_end_t sv[GA_NWALL + 1], rv[GA_NWALL + 1];
+	int k, k2, i, j, ns, nr;
+
+	if (!g->diffraction || g->nedge == 0) return 0;
+	ns = make_ends(g, S, sv);
+	nr = make_ends(g, R, rv);
+	for (k = 0; k < g->nedge; k++) {
+		const ga_edge_t *e = &g->edge[k];
+		for (i = 0; i < ns; i++)
+			for (j = 0; j < nr; j++) {
+				double zc, Z[3];
+				int nlo = g->nsamples, nhi = -1;
+				if (!dif_integrate(g, e, &sv[i], &rv[j], sdelay, &nlo, &nhi, &zc) ||
+				    nhi < nlo)
+					continue;
+				edge_point(e, zc, Z);
+				dif_flush(g, si, band, &sv[i], &rv[j], Z, Z, -1, nlo, nhi);
+				g->recv[ri].ndiff++;
+				if (sv[i].wall >= 0 || rv[j].wall >= 0) g->recv[ri].ndiff_refl++;
+			}
+	}
+	if (g->diffraction_order < 2) return 0;
+	for (k = 0; k < g->nedge; k++)
+		for (k2 = 0; k2 < g->nedge; k2++) {
+			const ga_edge_t *e1 = &g->edge[k], *e2 = &g->edge[k2];
+			int mid;
+			if (k == k2 || e1->geom != e2->geom) continue;
+			for (mid = -1; mid < GA_NWALL; mid++) {
+				if (mid >= 0 && !mid_wall_live(g, e1->geom, mid)) continue;
+				for (i = 0; i < ns; i++)
+					for (j = 0; j < nr; j++) {
+						double z1, z2, Z1[3], Z2[3];
+						int nlo = g->nsamples, nhi = -1;
+						if (!dif_integrate2(g, e1, e2, mid, &sv[i], &rv[j], sdelay,
+						                    &nlo, &nhi, &z1, &z2) || nhi < nlo)
+							continue;
+						edge_point(e1, z1, Z1);
+						edge_point(e2, z2, Z2);
+						dif_flush(g, si, band, &sv[i], &rv[j], Z1, Z2, mid, nlo, nhi);
+						g->recv[ri].ndiff2++;
+					}
+			}
+		}
+	return 0;
+}

@@ -170,6 +170,46 @@ static void synth_tail(ga_t *g, int ri, double *band)
 	}
 }
 
+/* 回折を使うときの位置の微小なずらし [m] (室の中心の側へ、軸ごとに違う量)。
+ * 音源・受音点が障害物の面の延長に厳密に載る配置 (衝立の上端と同じ高さ — 実務で
+ * 普通にある) では、直接音・鏡像の可視性は「見える」か「見えない」の一方に
+ * 決まるのに、それを補う回折の項は境界の上で 0 になり、合計が約 2 倍になる。
+ * 全音場は境界で連続なので、両方に同じずらした位置を渡せば正しい値になる
+ * (10 um は 48 kHz の 1 標本の 0.2 %)。2 点で量を変えるのは、対称な配置で
+ * 反射点が稜線に厳密に載ったままになるのを避けるため。どちらを大きくするかは
+ * 座標の順 (辞書式) で決め、音源か受音点かには依らない — 入れ替えても同じ
+ * 2 点になり、相反性が厳密に保たれる。 */
+static void nudge_point(const ga_t *g, double s, double *p)
+{
+	p[0] += (p[0] <= 0.5 * (g->x0 + g->x1)) ? 0.71 * s : -0.71 * s;
+	p[1] += (p[1] <= 0.5 * (g->y0 + g->y1)) ? 1.00 * s : -1.00 * s;
+	p[2] += (p[2] <= 0.5 * (g->z0 + g->z1)) ? 0.83 * s : -0.83 * s;
+}
+
+/* 音源 sidx と受音点 r の位置を置き換える (元の値は save[6] に入れて返す) */
+static void nudge_pair(ga_t *g, int r, int sidx, double *save)
+{
+	double *sp = g->feedpos + 3 * sidx;
+	double q[3];
+	int i, first = 1;                      /* 1 = 音源の方が座標の順で先 */
+
+	q[0] = g->recv[r].x; q[1] = g->recv[r].y; q[2] = g->recv[r].z;
+	for (i = 0; i < 3; i++) { save[i] = sp[i]; save[3 + i] = q[i]; }
+	for (i = 0; i < 3; i++)
+		if (sp[i] != q[i]) { first = sp[i] < q[i]; break; }
+	nudge_point(g, first ? 1.0e-5 : 0.6e-5, sp);
+	nudge_point(g, first ? 0.6e-5 : 1.0e-5, q);
+	g->recv[r].x = q[0]; g->recv[r].y = q[1]; g->recv[r].z = q[2];
+}
+
+static void nudge_restore(ga_t *g, int r, int sidx, const double *save)
+{
+	int i;
+
+	for (i = 0; i < 3; i++) g->feedpos[3 * sidx + i] = save[i];
+	g->recv[r].x = save[3]; g->recv[r].y = save[4]; g->recv[r].z = save[5];
+}
+
 int ga_synth(ga_t *g)
 {
 	int r, b, n, prog = GA_PROG_RAYS;
@@ -184,15 +224,40 @@ int ga_synth(ga_t *g)
 		memset(g->band, 0, (size_t)GA_NBAND * g->nsamples * sizeof(double));
 		{
 			int sidx;
+			const int nudge = g->diffraction && g->nedge > 0;
+			double save[6];
 			g->recv[r].nimage = 0;
 			g->recv[r].nblocked = 0;
-			for (sidx = 0; sidx < g->nsrc; sidx++)
-				if (ga_images(g, r, sidx, g->band) != 0) return 1;
+			for (sidx = 0; sidx < g->nsrc; sidx++) {
+				int rc;
+				if (nudge) nudge_pair(g, r, sidx, save);
+				rc = ga_images(g, r, sidx, g->band);
+				if (nudge) nudge_restore(g, r, sidx, save);
+				if (rc != 0) return 1;
+			}
 			ga_log(g, "point #%d: image sources up to order %d over %d "
 			       "surfaces -> %d visible, %d blocked by obstacles "
 			       "(%d source%s)", r + 1, g->order, g->nsurf,
 			       g->recv[r].nimage, g->recv[r].nblocked,
 			       g->nsrc, (g->nsrc > 1) ? "s" : "");
+			g->recv[r].ndiff = 0;
+			g->recv[r].ndiff_refl = 0;
+			g->recv[r].ndiff2 = 0;
+			for (sidx = 0; sidx < g->nsrc; sidx++) {
+				int rc;
+				if (nudge) nudge_pair(g, r, sidx, save);
+				rc = ga_diffraction(g, r, sidx, g->band);
+				if (nudge) nudge_restore(g, r, sidx, save);
+				if (rc != 0) return 1;
+			}
+			if (g->diffraction)
+				ga_log(g, "point #%d: edge diffraction from %d (source, edge) "
+				       "pair(s) of %d edge(s) (%d of them via a wall reflection)",
+				       r + 1, g->recv[r].ndiff, g->nedge, g->recv[r].ndiff_refl);
+			if (g->diffraction && g->diffraction_order >= 2)
+				ga_log(g, "point #%d: second-order diffraction from %d (source, "
+				       "edge pair, reflection) path families", r + 1,
+				       g->recv[r].ndiff2);
 		}
 		synth_tail(g, r, g->band);
 
