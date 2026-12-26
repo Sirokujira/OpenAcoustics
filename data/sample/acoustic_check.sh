@@ -58,7 +58,9 @@
 #      除外、false 指定 = 省略 (ビット一致)、床での鏡面反射を含む回折が
 #      床で鏡映した全空間の計算と一致 (±0.5%)。2 次回折 (diffraction_order = 2) :
 #      GTD の 2 重回折 ±4%、影の境界の連続性、床に立てた衝立 = 鏡映した全空間、
-#      衝立の上端と同じ高さの音源・受音点、面の上に立つ壁の遮蔽、床を突き抜けた衝立
+#      障害物の面での反射を含む
+#      経路 = 床の計算 / 鏡像音源、別々の障害物の間 (平行・ねじれの GTD、
+#      連続性、床の鏡映、反射板の端)、衝立の上端と同じ高さの音源・受音点、面の上に立つ壁の遮蔽、床を突き抜けた衝立
 #  (L) バンド別の散乱係数 (scattering の配列指定) : s_b = 0 のバンドの DFT が
 #      閉形式 |A0 e^{-iwt0} + A1 e^{-iwt1}| と ±1% (そのバンドは鏡面が
 #      減らず拡散も混ざらない)、3 つの指定経路 (absorption 行 / 室既定 /
@@ -1986,7 +1988,7 @@ ga_run ga_diffr_mirror ga_diffr_mirror.ofd ga_diffr_mirror.ofdx && {
 		chk "diffr via floor ${f} Hz" "$(ga_mag "$WORK/ga_diffr_floor/r.txt" $f)" \
 		    "$(ga_mag "$WORK/ga_diffr_mirror/r.txt" $f)" 0.005
 	done
-	if grep -q "edge diffraction from 4 (source, edge) pair(s) of 8 edge(s) (3 of them via a wall reflection)" \
+	if grep -q "edge diffraction from 4 (source, edge) pair(s) of 8 edge(s) (3 of them via a specular reflection)" \
 	        "$WORK/ga_diffr_floor/solver.log"; then
 		say_ok "diffr via floor paths" " (直接 1 + 床の反射を含む 3)"
 	else
@@ -2019,10 +2021,10 @@ fi
 # 反射を含む経路の可視性は実の区間で判定する : 音源の真下 (床から 1.0〜1.1 m) に
 # 小さな板を浮かせると、音源 -> 床の反射点の区間だけが遮られる (音源 -> 稜線の
 # 直接の経路も、反射点 -> 稜線の区間も板の上下を通る。板自身の稜線は受音点から
-# 直方体の陰)。したがって床が吸音 (反射なし) なら板の有無で rir.wav はバイト
-# 一致し、床が剛なら音源側で反射する経路が欠けて波形が変わる。展開した直線
+# 直方体の陰。板の面は吸音にして、板で反射する経路を除く)。したがって床が吸音
+# (反射なし) なら板の有無で rir.wav はバイト一致し、床が剛なら音源側で反射する経路が欠けて波形が変わる。展開した直線
 # (鏡像 -> 稜線) だけで可視性を判定すると、剛な床でも板の有無で変わらない。
-fl_plate() {   # fl_plate <case> <floor alpha> <plate 0/1>
+fl_plate() {   # fl_plate <case> <floor alpha> <plate 0/1> <追加の sed 式>
 	rm -rf "$WORK/$1"; mkdir -p "$WORK/$1"
 	if [ "$3" = 1 ]; then
 		sed 's/^end$/geometry = 1 1 20.7 21.3 17.968 18.568 2.0 2.1\
@@ -2030,11 +2032,12 @@ end/' "$SRC/ga_diffr_floor.ofd" > "$WORK/$1/ga_diffr_floor.ofd"
 	else
 		cp "$SRC/ga_diffr_floor.ofd" "$WORK/$1/"
 	fi
-	sed "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [$2, $2, $2, $2, $2, $2]/" \
+	sed "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [$2, $2, $2, $2, $2, $2]/$4" \
 	    "$SRC/ga_diffr_floor.ofdx" > "$WORK/$1/ga_diffr_floor.ofdx"
 	"$GA_SOLVER" "$WORK/$1" > /dev/null 2>&1
 }
-if fl_plate ga_dpl_open 0 1 && fl_plate ga_dpl_abs0 1 0 && fl_plate ga_dpl_abs1 1 1 &&
+pl_abs='; s/"acoustic": {/"acoustic": { "obstacles": [ { "geometry": 2, "alpha": [1, 1, 1, 1, 1, 1] } ],/'
+if fl_plate ga_dpl_open 0 1 "$pl_abs" && fl_plate ga_dpl_abs0 1 0 '' && fl_plate ga_dpl_abs1 1 1 "$pl_abs" &&
    cmp -s "$WORK/ga_dpl_abs0/rir.wav" "$WORK/ga_dpl_abs1/rir.wav"; then
 	dump "$WORK/ga_dpl_open/rir.wav" > "$WORK/ga_dpl_open/r.txt"
 	paste "$WORK/ga_diffr_floor/r.txt" "$WORK/ga_dpl_open/r.txt" | awk '
@@ -2171,6 +2174,17 @@ if d2_run ga_d2_deep ga_diffr2_floor \
 else
 	say_ng "diffr2 through the floor" " (solver failed)"
 fi
+# 回折の積分は OpenMP で並列だが、足し込みは経路の番号順 : スレッド数 1 と 4 で一致
+mkdir -p "$WORK/ga_d2_t1" "$WORK/ga_d2_t4"
+cp "$SRC/ga_diffr2_floor.ofd" "$SRC/ga_diffr2_floor.ofdx" "$WORK/ga_d2_t1/"
+cp "$SRC/ga_diffr2_floor.ofd" "$SRC/ga_diffr2_floor.ofdx" "$WORK/ga_d2_t4/"
+if OMP_NUM_THREADS=1 "$GA_SOLVER" "$WORK/ga_d2_t1" > /dev/null 2>&1 &&
+   OMP_NUM_THREADS=4 "$GA_SOLVER" "$WORK/ga_d2_t4" > /dev/null 2>&1 &&
+   cmp -s "$WORK/ga_d2_t1/rir.wav" "$WORK/ga_d2_t4/rir.wav"; then
+	say_ok "diffr2 thread invariance" " (1 と 4 スレッドがビット一致)"
+else
+	say_ng "diffr2 thread invariance"
+fi
 # 反射係数 : 1 本の経路の床での反射は稜線の前・間・後の 0〜3 回なので、波形は
 # R の 3 次式。R = 0 / 0.4 / 0.7 / 1 の 4 本を通る 3 次式で R = 0.9 を予測する
 f2_run() {   # f2_run <case> <floor alpha>
@@ -2191,10 +2205,140 @@ else
 	say_ng "diffr2 reflection factor" " (solver failed)"
 fi
 
+# 障害物の面での反射を含む回折 : 室の床を 1 m 下げ、厚さ 1 m の板 (geometry #2、
+# 室いっぱい) を敷いて上面を元の床の高さに合わせると、板の上は元の床と同じ境界
+# なので、床の計算 (壁での反射) と同じ波形になる。1 次は床の alpha = 0.36、2 次
+# (稜線の間での反射を含む) は 0.19 の計算と比べる
+slab_vs() {   # slab_vs <label> <case> <元のケース> <次数の反射係数の alpha> <床の計算の波形>
+	mkdir -p "$WORK/$2"
+	sed 's/^zmesh = 1.0 20 21.0/zmesh = 0.0 21 21.0/; s/^end$/geometry = 1 1 0.0 40.0 0.0 40.0 0.0 1.0\
+end/' "$SRC/$3.ofd" > "$WORK/$2/$3.ofd"
+	sed "s/\"alpha\": \[0, 0, 0, 0, 0, 0\]/\"alpha\": [1, 1, 1, 1, 1, 1]/; s/\"acoustic\": {/\"acoustic\": { \"obstacles\": [ { \"geometry\": 2, \"alpha\": [$4, $4, $4, $4, $4, $4] } ],/" \
+	    "$SRC/$3.ofdx" > "$WORK/$2/$3.ofdx"
+	if "$GA_SOLVER" "$WORK/$2" > /dev/null 2>&1; then
+		dump "$WORK/$2/rir.wav" > "$WORK/$2/r.txt"
+		rel_l2 "$1" "$5" "$WORK/$2/r.txt" 1e-6
+	else
+		say_ng "$1" " (solver failed)"
+	fi
+}
+rel_l2() {   # rel_l2 <label> <基準の波形> <比べる波形> <許容>
+	paste "$2" "$3" | awk -v lb="$1" -v tol="$4" '
+		{ d = $1 - $2; e += d * d; s += $1 * $1 }
+		END { r = (s > 0) ? sqrt(e / s) : 1; ok = (s > 0 && r <= tol);
+		      printf "%-26s rel L2 = %.3g -> %s (<= %g)\n", lb, r, ok ? "OK" : "NG", tol;
+		      exit ok ? 0 : 1 }' || status=1
+}
+slab_vs "diffr via a slab" ga_dsl_1 ga_diffr_floor 0.36 "$WORK/ga_dfl_r08/r.txt"
+slab_vs "diffr2 via a slab" ga_dsl_2 ga_diffr2_floor 0.19 "$WORK/ga_d2r9/r.txt"
+# 有限の斜めの面 : 反射板の alpha = 0 と 1 の差 = 鏡像音源が稜線の見える区間だけを
+# 照らす計算 (指向性つき — 導出は ga_diffr_face.ofd)
+face_run() {   # face_run <case> <ofd の sed 式> <ofdx の sed 式>
+	mkdir -p "$WORK/$1"
+	sed "$2" "$SRC/ga_diffr_face.ofd" > "$WORK/$1/ga_diffr_face.ofd"
+	sed "$3" "$SRC/ga_diffr_face.ofdx" > "$WORK/$1/ga_diffr_face.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2>&1 && dump "$WORK/$1/rir.wav" > "$WORK/$1/r.txt"
+}
+face_abs='s/"geometry": 2, "alpha": \[0, 0, 0, 0, 0, 0\]/"geometry": 2, "alpha": [1, 1, 1, 1, 1, 1]/'
+if ga_run ga_diffr_face_img ga_diffr_face_img.ofd ga_diffr_face_img.ofdx &&
+   face_run ga_dface 's/x/x/' 's/x/x/' && face_run ga_dface_abs 's/x/x/' "$face_abs"; then
+	dump "$WORK/ga_diffr_face_img/rir.wav" > "$WORK/ga_diffr_face_img/r.txt"
+	paste "$WORK/ga_dface/r.txt" "$WORK/ga_dface_abs/r.txt" | awk '{ printf "%.10e\n", $1 - $2 }' \
+	    > "$WORK/ga_dface/d.txt"
+	rel_l2 "diffr via oblique face" "$WORK/ga_diffr_face_img/r.txt" "$WORK/ga_dface/d.txt" 0.01
+else
+	say_ng "diffr via oblique face" " (solver failed)"
+fi
+# 相反性 : 音源と受音点を入れ替えると、反射は稜線の後 (受音点側) に移る
+if face_run ga_dface_o 's/x/x/' '/"directivity"/d' &&
+   face_run ga_dface_r 's/^feed = .*/feed = z 17.1 20.78 20.3 1.0 0.0 50.0/; s/^point = .*/point = z 21.0 17.5 20.0 # deep/' \
+            '/"directivity"/d'; then
+	rel_l2 "diffr face reciprocity" "$WORK/ga_dface_o/r.txt" "$WORK/ga_dface_r/r.txt" 1e-6
+else
+	say_ng "diffr face reciprocity" " (solver failed)"
+fi
+
+# 別々の障害物の間の 2 次回折 (diffraction_between_obstacles、既定 false) : 導出は
+# ga_diffr_gap*.ofd
+gtdg() {   # gtdg <skew 0/1> <r1> <w> <r3> <thS> <th12> <th21> <thR> <f>
+	awk -v sk="$1" -v r1="$2" -v w="$3" -v r3="$4" -v a="$5" -v b="$6" -v c="$7" -v e="$8" -v f="$9" -v pi="$PI" '
+		function D(x, y,   n, q) { n = 1.5; q = pi / 180;
+		  return sin(pi / n) / (n * sqrt(4 * pi * pi * f / 343)) * (1 / (cos(pi / n) - cos((x - y) * q / n)) + 1 / (cos(pi / n) - cos((x + y) * q / n))) }
+		BEGIN { v = D(b, a) * D(e, c) / (4 * pi);
+		        # v /= a ? b : c は macOS の awk が (v /= a) ? .. と読むので分ける
+		        if (sk + 0) v = v / sqrt(r1 * (r1 + w) * r3 * (w + r3));
+		        else v = v / sqrt(r1 * w * r3 * (r1 + w + r3));
+		        printf "%.10e", (v < 0) ? -v : v }'
+}
+gap_run() {   # gap_run <case> <元のケース> <ofd の sed 式> <ofdx の sed 式>
+	d2_run "$1" "$2" "$3" "$4" && dump "$WORK/$1/rir.wav" > "$WORK/$1/r.txt"
+}
+gap_off='s/"diffraction_between_obstacles": true/"diffraction_between_obstacles": false/'
+ga_run ga_diffr_gap ga_diffr_gap.ofd ga_diffr_gap.ofdx && {
+	d="$WORK/ga_diffr_gap"
+	for r in deep upper lower; do dump "$d/rir_$r.wav" | awk 'NR <= 3000' > "$d/$r.txt"; done
+	for f in 2000 4000 8000; do
+		chk "gap GTD ${f} Hz" "$(ga_mag "$d/deep.txt" $f)" \
+		    "$(gtdg 0 3.08058436 7.81024968 2.7513633 13.1340223 230.194429 50.1944289 250.906508 $f)" 0.04
+	done
+	for f in 500 4000; do
+		chk "gap continuity ${f} Hz" "$(ga_mag "$d/lower.txt" $f)" "$(ga_mag "$d/upper.txt" $f)" 0.03
+	done
+}
+# 既定 (キー省略) = false。次数 1 のままの指定は効かないので warning を出す
+if gap_run ga_gap_off ga_diffr_gap 's/x/x/' "$gap_off" &&
+   gap_run ga_gap_abs ga_diffr_gap 's/x/x/' '/"diffraction_between_obstacles"/d; s/"diffraction_order": 2,/"diffraction_order": 2/' &&
+   cmp -s "$WORK/ga_gap_off/rir_upper.wav" "$WORK/ga_gap_abs/rir_upper.wav" &&
+   grep -q "warning: point #1 received no energy" "$WORK/ga_gap_abs/solver.log" &&
+   gap_run ga_gap_o1 ga_diffr_gap 's/x/x/' 's/"diffraction_order": 2/"diffraction_order": 1/' &&
+   grep -q "warning: diffraction_between_obstacles needs" "$WORK/ga_gap_o1/solver.log"; then
+	say_ok "gap opt-in" " (false = 省略、次数 1 では warning)"
+else
+	say_ng "gap opt-in"
+fi
+# ねじれの 2 稜線 : true と false の差を、最初の到達から 1 m ぶんの窓で比べる
+if gap_run ga_gap_sk ga_diffr_gap_skew 's/x/x/' 's/x/x/' &&
+   gap_run ga_gap_sk0 ga_diffr_gap_skew 's/x/x/' "$gap_off"; then
+	paste "$WORK/ga_gap_sk/r.txt" "$WORK/ga_gap_sk0/r.txt" | awk -v pi="$PI" '
+		BEGIN { n0 = int((1.5 * sqrt(2) + 4.2) / 343 * 48000); m = int(48000 / 343) }
+		NR <= n0 + m { i = NR - 1 - n0 - m / 2;
+		  printf "%.10e\n", ($1 - $2) * ((i < 0) ? 1 : 0.5 + 0.5 * cos(pi * i / (m / 2))) }' > "$WORK/ga_gap_sk/d.txt"
+	for f in 2000 4000 8000; do
+		chk "gap skew GTD ${f} Hz" "$(ga_mag "$WORK/ga_gap_sk/d.txt" $f)" \
+		    "$(gtdg 1 2.121320344 2 2.2 45 180 180 45 $f)" 0.05
+	done
+else
+	say_ng "gap skew GTD" " (solver failed)"
+fi
+if gap_run ga_gap_skr ga_diffr_gap_skew \
+       's/^feed = .*/feed = z 23.555634918610 20.0 21.555634918610 1.0 0.0 50.0/; s/^point = .*/point = z 18.5 21.5 20.0 # above/' \
+       's/x/x/'; then
+	rel_l2 "gap reciprocity" "$WORK/ga_gap_sk/r.txt" "$WORK/ga_gap_skr/r.txt" 1e-4
+else
+	say_ng "gap reciprocity" " (solver failed)"
+fi
+if gap_run ga_gap_fl ga_diffr_gap_floor 's/x/x/' 's/x/x/' && gap_run ga_gap_mi ga_diffr_gap_mirror 's/x/x/' 's/x/x/'; then
+	rel_l2 "gap via floor" "$WORK/ga_gap_mi/r.txt" "$WORK/ga_gap_fl/r.txt" 0.01
+else
+	say_ng "gap via floor" " (solver failed)"
+fi
+# 反射板の端 : 反射点が板の縁を横切ると「板で反射 -> 稜線」が途切れるが、「板の縁 ->
+# 稜線」の回折が補う (板の縁を反射点の両側 4 mm に置いた 2 本。片方だけなら 1.8 倍違う)
+plate_run() {   # plate_run <case> <板の縁の y> <板の反対の縁の y>
+	gap_run "$1" ga_diffr_gap_skew "s/^geometry = 1 1 22.*/geometry = 1 1 24.0 24.4 $2 $3 2.0 38.0/; s/^feed = .*/feed = z 21.0 17.5 20.0 1.0 0.0 50.0/; s/^point = .*/point = z 17.1 20.78 20.3 # deep/" 's/x/x/'
+}
+if plate_run ga_gap_pa 18.567428571 19.267428571 && plate_run ga_gap_pb 18.575428571 19.275428571; then
+	for r in pa pb; do awk 'NR <= 2600' "$WORK/ga_gap_$r/r.txt" > "$WORK/ga_gap_$r/c.txt"; done
+	chk "gap reflector end 500 Hz" "$(ga_mag "$WORK/ga_gap_pb/c.txt" 500)" "$(ga_mag "$WORK/ga_gap_pa/c.txt" 500)" 0.03
+else
+	say_ng "gap reflector end" " (solver failed)"
+fi
+
 echo "--- (F) ga determinism (bit-identical reruns and thread invariance)"
 # 乱数生成器を使わない (レイ方向は球面フィボナッチ格子、拡散反射の抽選は
 # 決定的な整数ハッシュ、後期残響の符号列は固定初期値の LFSR)。
-# ソルバー自体は OpenMP を使わないので、スレッド数にも依存しない。
+# OpenMP を使うのは回折の積分だけで、足し込みの順序は固定してある (回折の
+# スレッド数不変性は (O) で判定)。
 d="$WORK/ga_lossless"
 cp "$d/rir.wav" "$d/rir_run1.wav"
 if "$GA_SOLVER" "$d" > /dev/null 2>&1 && cmp -s "$d/rir_run1.wav" "$d/rir.wav"; then

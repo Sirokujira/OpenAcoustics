@@ -124,6 +124,18 @@ static int any_obstacle_hits(const ga_t *g, const double p0[3], const double p1[
 	return 0;
 }
 
+/* 障害物 n が線分を遮るか (any_obstacle_hits の 1 個ぶん) */
+int ga_seg_hits(const ga_t *g, int n, const double p0[3], const double p1[3])
+{
+	const ga_geom_t *o = &g->geom[n];
+	double d[3], t, nrm[3];
+	int face;
+	if (!o->ok) return 0;
+	if (o->kind == GA_SOLID_BOX) return seg_hits_box(p0, p1, o->lo, o->hi);
+	d[0] = p1[0] - p0[0]; d[1] = p1[1] - p0[1]; d[2] = p1[2] - p0[2];
+	return ga_solid_entry(o, p0, d, GA_SEG_EPS, 1.0 - GA_SEG_EPS, &t, nrm, &face);
+}
+
 /* 回折の可視性 : any_obstacle_hits と同じ判定で、障害物 skip を除く
  * (稜線の点は自分の形状の表面にあるので、それ自身は遮蔽に数えない —
  * 凸形状は楔の流体側からの経路を遮らない)。 */
@@ -207,10 +219,29 @@ static double surf_refl(const ga_t *g, const ga_surf_t *s, int band, double ct)
 	return (zc - 1.0) / (zc + 1.0);
 }
 
-/* 回折 (ga_diffr.c) が室の壁での鏡面反射に使う — 鏡像法と同じ反射係数 */
+/* 回折 (ga_diffr.c) が鏡面反射に使う — 鏡像法と同じ反射係数 */
 double ga_surf_refl(const ga_t *g, const ga_surf_t *s, int band, double ct)
 {
 	return surf_refl(g, s, band, ct);
+}
+
+/* 回折 (ga_diffr.c) が使う面の演算 */
+void ga_surf_mirror(const ga_surf_t *s, const double p[3], double q[3])
+{
+	surf_mirror(s, p, q);
+}
+
+double ga_surf_front(const ga_surf_t *s, const double p[3])
+{
+	return surf_front(s, p);
+}
+
+int ga_surf_contains(const ga_surf_t *s, const double X[3])
+{
+	int u, w;
+	if (s->axis < 0) return surf_poly_contains(s, X);
+	u = (s->axis + 1) % 3; w = (s->axis + 2) % 3;
+	return X[u] >= s->lo[0] && X[u] <= s->hi[0] && X[w] >= s->lo[1] && X[w] <= s->hi[1];
 }
 
 /* ── 鏡像法 ─────────────────────────────────────────────────────── */

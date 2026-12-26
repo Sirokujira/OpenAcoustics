@@ -187,7 +187,8 @@ typedef struct {
 	long   nhit;                     /* 検出球を通過したレイの数 */
 	int    ndiff;                    /* 回折が届いた (音源, 稜線, 反射の並び) の組の数 */
 	int    ndiff2;                   /* 2 次回折が届いた (音源, 稜線の対, 反射) の組の数 */
-	int    ndiff_refl;               /* そのうち室の壁での鏡面反射を含むもの */
+	int    ndiff_gap;                /* 自由空間を渡る 2 次回折の経路族の数 */
+	int    ndiff_refl;               /* ndiff のうち鏡面反射を含むもの */
 } ga_recv_t;
 
 /* ── コンテキスト (唯一の状態。main で 1 個確保) ────────────────── */
@@ -260,11 +261,13 @@ typedef struct {
 	/* 1 次エッジ回折 (.ofdx acoustic.ga.diffraction、opt-in — 既定 false =
 	 * 従来どおり回折なし)。稜線は setup で障害物から抽出する (ga_diffr.c)。 */
 	int        diffraction;
+	int        diffraction_gap;          /* 1 = 別々の障害物の間の 2 次回折も (既定 0。
+	                                      * acoustic.ga.diffraction_between_obstacles) */
 	int        diffraction_order;        /* 1 (既定) / 2 = 稜線 -> 稜線も (acoustic.ga.diffraction_order) */
 	ga_edge_t *edge;
 	int        nedge;
 	int        nedge_wall;               /* 室の壁の上にあり除いた稜線の数 */
-	double    *dif;                      /* 広帯域の作業列 (nsamples、回折 1 本分) */
+	double    *dif;                      /* 広帯域の作業列 (スレッドごとに nsamples) */
 	double rsphere_user;                 /* > 0 なら検出球半径を強制 */
 
 	/* 空気吸収 (ISO 9613-1) */
@@ -361,15 +364,23 @@ double ga_solid_distance(const ga_geom_t *o, double x, double y, double z);
 int ga_images(ga_t *g, int r, int si, double *band);
 /* 線分 p0 -> p1 が障害物 (skip 番目を除く) に遮られるか (回折の可視性用) */
 int ga_seg_blocked(const ga_t *g, const double p0[3], const double p1[3], int skip);
+/* 線分 p0 -> p1 が障害物 n に遮られるか */
+int ga_seg_hits(const ga_t *g, int n, const double p0[3], const double p1[3]);
 /* 面 s のバンド b の鏡面反射係数 (角度依存吸音なら cos ct の局所反応 R) */
 double ga_surf_refl(const ga_t *g, const ga_surf_t *s, int band, double ct);
+/* 平らな面 s の演算 (回折用) : 点の鏡映 / 音場側から測った符号付き距離 /
+ * 平面上の点 X が面の範囲 (辺を含む) にあるか */
+void   ga_surf_mirror(const ga_surf_t *s, const double p[3], double q[3]);
+double ga_surf_front(const ga_surf_t *s, const double p[3]);
+int    ga_surf_contains(const ga_surf_t *s, const double X[3]);
 
 /* ga_diffr.c : 1 次エッジ回折 (Biot–Tolstoy–Medwin、剛な楔)
  *   ga_diffr_prepare : 障害物の稜線を抽出する (diffraction が off なら何もしない)
- *   ga_diffraction   : 音源 si -> 受音点 r の回折 (稜線の前後に室の壁での
- *                      鏡面反射を各 0〜1 回含む経路も) を band[] へ置く */
+ *   ga_diffraction   : 音源 si -> 受音点 r の回折 (稜線の前後に室の壁か
+ *                      別の障害物の平らな面での鏡面反射を各 0〜1 回含む経路も) を band[] へ置く */
 int ga_diffr_prepare(ga_t *g);
 int ga_diffraction(ga_t *g, int r, int si, double *band);
+int ga_dif_threads(void);      /* 回折の積分に使うスレッド数の上限 (OpenMP なしなら 1) */
 int ga_rays(ga_t *g);
 
 /* ga_synth.c : バンド別インパルス列 + エコーグラム -> RIR

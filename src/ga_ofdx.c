@@ -20,7 +20,7 @@
  *   ga = { image_order, rays, temperature_c, humidity_percent, pressure_kpa,
  *          air_absorption, receiver_radius_m, duration_s, scattering,
  *          angle_dependent_absorption, obstacles, diffraction,
- *          diffraction_order }
+ *          diffraction_order, diffraction_between_obstacles }
  *       幾何音響ソルバー固有の設定。すべて省略可 (省略時は既定値)。
  */
 #include <stdio.h>
@@ -748,6 +748,12 @@ static int parse_ga(ga_t *g, js_t *j)
 			/* 1 次エッジ回折 (ga_diffr.c)。既定 false = 従来どおり回折なし */
 			if (jbool(j, &bv)) return 1;
 			g->diffraction = bv;
+		}
+		else if (!strcmp(key, "diffraction_between_obstacles")) {
+			/* 別々の障害物の稜線の間の 2 次回折。既定 false。diffraction = true と
+			 * diffraction_order = 2 のときだけ効く (効かない指定は setup が warning) */
+			if (jbool(j, &bv)) return 1;
+			g->diffraction_gap = bv;
 		}
 		else if (!strcmp(key, "diffraction_order")) {
 			/* 回折の次数 : 1 (既定) = 稜線 1 本、2 = 同じ障害物の面で
