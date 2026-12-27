@@ -142,6 +142,19 @@ int ac_write_metadata(ac_t *ac)
 		fprintf(fp, "  \"boundary_alpha_bands_used\": %d,\n", ac->alpha_nband);
 		fprintf(fp, "  \"boundary_alpha_band_hi_hz\": %.10g,\n", ac->alpha_band_hi);
 	}
+	if (ac->nfill > 0) {       /* 直方体でない室 (追加キー)。格子の上の実効値 */
+		int n, first = 1;
+		fprintf(fp, "  \"room\": { \"volume_m3\": %.10g, \"surface_m2\": %.10g },\n",
+		        ac->room_vol, ac->room_area);
+		fprintf(fp, "  \"room_fill\": [");
+		for (n = 0; n < ac->ngeom; n++)
+			if (ac->fill_role[n]) {
+				fprintf(fp, "%s{ \"geometry\": %d, \"role\": %d }",
+				        first ? "" : ", ", n + 1, (int)ac->fill_role[n]);
+				first = 0;
+			}
+		fprintf(fp, "],\n");
+	}
 	/* 角度依存吸音 (opt-in) — 追加キーのみ。boundary_zeta は境界に実際に
 	 * 使った規格化インピーダンス (剛壁は 0)。off でも従来式の
 	 * Z/(rho c) が入るので、両モードの壁を同じ土俵で比べられる。 */

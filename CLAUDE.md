@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 280 判定 (FDTD 105 + 幾何音響 175)。1 本のスクリプトが
+# 検証 : 解析解との比較 304 判定 (FDTD 115 + 幾何音響 189)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**280 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**304 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -69,6 +69,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 | `src/ga_setup.c` | 室/反射面集合/境界 (Paris の逆解)/ISO 9613-1/Eyring/確保 |
 | `src/ga_trace.c` | 一般化鏡像法 (面集合・可視性判定) と光線追跡 (エコーグラム) |
 | `src/ga_shape.c` | 障害物の厳密形状 (全 13 shape の内外判定・直線との交差と法線・多面体の面) |
+| `src/ga_room.c` | 直方体でない室 (`acoustic.room.fill`): 埋め草を除いた容積・表面積 (多角形の切り落とし) |
 | `src/ga_diffr.c` | エッジ回折 (opt-in、1 次・2 次): 稜線の抽出と Biot–Tolstoy–Medwin の積分 |
 | `src/ga_synth.c` | 分数遅延の反射配置、バンド重み、自前 radix-2 FFT、RIR 合成 |
 | `src/ga_json.c` | metadata.json / metrics.json |
@@ -179,6 +180,17 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    a < 1 で aim が無い / 0 ベクトル、未知の名前、範囲外は非零終了。
    無指向 (キー省略・omni・全バンド 1) は双極子の経路に入らず、従来と
    rir.wav がビット一致する。
+
+11. **直方体でない室は `acoustic.room.fill[]`** (opt-in、両ソルバー対称。契約は
+   OpenFDTD-X の ADR-0017)。直方体の余りを埋める障害物 (shape 1, 31〜33) に
+   `role` (1 天井 / 2 側壁 / 3 後壁 / 4 床) を付けると、その壁の吸音率を使い
+   (`acoustic.obstacles[]` の行があれば優先)、容積・表面積から除く。キーが
+   無ければ両ソルバーともビット一致。音の経路は普通の障害物のままで正しい
+   ので変えない。FDTD では傾いた面が階段になって面積が s = |nx|+|ny|+|nz| 倍に
+   なるので、**埋め草の面だけ**インピーダンスを s 倍する (`fill_slope`)。普通の
+   障害物には掛けない (既存入力の結果を変えないため)。軸平行の面は s = 1 で、
+   直方体で埋めた室は小さい直方体の室とビット一致する。残響時間には階段の
+   凹凸の影響が残る (補正では消えない — 消えたと書かない)。番人は (Q)。
 
 ## 幾何音響 (ofdx_acoustic_ga) の不変条件 — 番人は acoustic_check.sh の (A)〜(G)
 
@@ -353,7 +365,8 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 - 幾何音響の拡張は `.ofdx` の `acoustic.ga` に足す (未知キー無視を保つ)。
   FDTD 側は `acoustic.ga` を未知キーとして読み飛ばすので、1 つの `.ofdx` を
   両ソルバーで共有できる。**この性質を壊さないこと**。
-- 幾何音響で未対応のもの (非直方体の室・3 次以上の回折・障害物の面や
+- 幾何音響で未対応のもの (2 方向に傾いた面・曲がった壁・三角形メッシュの室 (1 方向に傾いた
+  壁・天井は `acoustic.room.fill` で対応済み)・3 次以上の回折・障害物の面や
   壁での合わせて 2 回以上の反射を稜線の片側に含む回折・
   1 次を超える音源の指向性) は
   ReadMe の「幾何音響の制約」に書いてある。音源ごとのゲイン・遅延・指向性は

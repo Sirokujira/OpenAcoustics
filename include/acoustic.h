@@ -130,6 +130,12 @@ typedef struct {
 	 * 丸ごと読み飛ばす規約 — 既存入力の FDTD 結果を変えないため)。 */
 	unsigned char *obs_has;            /* ngeom 要素 : 1 = 材質指定あり */
 	double        *obs_bands;          /* ngeom * AC_NBAND_OFDX (125 Hz .. 4 kHz) */
+	/* 直方体でない室 (.ofdx acoustic.room.fill[]) : ngeom 要素。0 = 普通の
+	 * 障害物、1..4 = 室の外を埋める物で、吸音表の行 (天井 / 側壁 / 後壁 / 床) の
+	 * 材質を使う。NULL = 指定なし = 直方体の室 (従来動作)。 */
+	unsigned char *fill_role;
+	int            nfill;
+	double         room_vol, room_area;  /* 埋め草を除いた室 (nfill > 0 のとき) */
 	ac_oface_t    *oface;              /* 吸音性の障害物の界面 (setup で作成) */
 	long           noface;
 	double     srcx, srcy, srcz;       /* feed #1 の位置 (metadata の source 用) */

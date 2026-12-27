@@ -122,6 +122,10 @@ typedef struct {
 	 * 2 = acoustic.ga.obstacles (幾何音響専用 — 1 より優先。既存入力の
 	 * 後方互換のため。JSON の並び順に依らない)。 */
 	int    mat_src;
+	/* 直方体でない室 (.ofdx acoustic.room.fill[]) : 0 = 普通の障害物、1..4 =
+	 * 室の外を埋める物で、吸音表の行 (天井 / 側壁 / 後壁 / 床) の材質を使う */
+	int    fill_role;
+	double fill_area;   /* 室に露出している面積 [m^2] (ga_room.c) */
 	double mat_alpha[GA_NBAND];  /* バンド別吸音率 (既定 0 = 剛体) */
 	double mat_scatter[GA_NBAND]; /* 散乱係数 (バンド別。[0] < 0 = 室の既定) */
 } ga_geom_t;
@@ -282,7 +286,8 @@ typedef struct {
 	double t60max;                       /* Eyring のバンド最大 (無損失は -1) */
 	double tsabmax;                      /* Sabine のバンド最大 (無損失は -1) */
 	double flo, fhi;                     /* 有効帯域 [Hz] */
-	double vol, area;                    /* 室容積 / 表面積 */
+	double vol, area;                    /* 室容積 / 表面積 (埋め草を除いた室) */
+	int    nfill;                        /* 埋め草の数 (0 = 直方体の室) */
 
 	/* エコーグラム (nrecv * nbins * GA_NBAND) */
 	int     nbins;
@@ -339,6 +344,9 @@ double ga_air_alpha_db_m(double f_hz, double temp_c, double humid_pct,
 double ga_alpha_stat(double zeta);
 double ga_zeta_from_alpha(double alpha_stat);   /* 逆問題 (zeta >= peak の枝) */
 #define GA_ALPHA_STAT_MAX 0.9514   /* 局所反応・実インピーダンスの上限 (概数) */
+
+/* ga_room.c : 埋め草 (acoustic.room.fill) を除いた室の容積・表面積 */
+int ga_room_measure(ga_t *g, double swall[GA_NWALL]);
 
 /* ga_trace.c : 鏡像法 (早期反射) と光線追跡 (後期残響)
  *   ga_images : 音源 si (feedpos の添字) から受音点 r への可視な鏡像を

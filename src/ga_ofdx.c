@@ -23,6 +23,7 @@
  *          diffraction_order, diffraction_between_obstacles }
  *       幾何音響ソルバー固有の設定。すべて省略可 (省略時は既定値)。
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -466,6 +467,89 @@ static int parse_obstacle_row(ga_t *g, js_t *j, int level)
 	return 0;
 }
 
+/* ── acoustic.room.fill : 室の外を埋める障害物 (直方体でない室) ────────
+ * "room": { "fill": [ { "geometry": 1 起点の番号, "role": 1..4 }, ... ] }
+ * (契約は OpenFDTD-X の ADR-0017。acoustic 直下 — FDTD 側も同じキーを
+ * 読む)。role は吸音表の行 (1 天井 / 2 側壁 / 3 後壁 / 4 床) で、その壁の
+ * 吸音率を埋め草の面に使う (acoustic.obstacles[] に同じ番号があればそちらが
+ * 優先)。存在しない番号・範囲外の role は非零終了。 */
+static int parse_fill_row(ga_t *g, js_t *j)
+{
+	char key[64];
+	double v;
+	int idx = 0, role = 0, enabled = 1;
+	if (jexpect(j, '{')) return 1;
+	if (jpeek(j) == '}') j->s++;
+	else for (;;) {
+		if (jstring(j, key, sizeof(key))) return 1;
+		if (jexpect(j, ':')) return 1;
+		if (!strcmp(key, "enabled")) {
+			if (jbool(j, &enabled)) return 1;
+		}
+		else if (!strcmp(key, "geometry")) {
+			if (jnumber(j, &v)) return 1;
+			idx = (v == floor(v) && fabs(v) < 1e9) ? (int)v : 0;
+		}
+		else if (!strcmp(key, "role")) {
+			if (jnumber(j, &v)) return 1;
+			role = (v == 1.0 || v == 2.0 || v == 3.0 || v == 4.0) ? (int)v : -1;
+		}
+		else {
+			if (jskip(j)) return 1;
+		}
+		if (jpeek(j) == ',') { j->s++; continue; }
+		if (jexpect(j, '}')) return 1;
+		break;
+	}
+	if (!enabled) return 0;
+	if (idx < 1 || idx > g->ngeom) {
+		ga_err(g, ".ofdx acoustic.room.fill: geometry = %d does not match any "
+		       "geometry line in the .ofd (it has %d — the index is 1-based, same "
+		       "as \"geometry #N\" in solver.log)", idx, g->ngeom);
+		return 1;
+	}
+	if (role < 1) {
+		ga_err(g, ".ofdx acoustic.room.fill: geometry #%d needs \"role\": 1 "
+		       "(ceiling), 2 (side wall), 3 (rear wall) or 4 (floor)", idx);
+		return 1;
+	}
+	if (g->geom[idx - 1].fill_role) {
+		ga_log(g, "warning: .ofdx acoustic.room.fill has multiple rows for "
+		       "geometry #%d — using the first", idx);
+		return 0;
+	}
+	g->geom[idx - 1].fill_role = role;
+	g->nfill++;
+	return 0;
+}
+
+/* acoustic.room : 読むのは fill だけ (他の子キーは読み飛ばす) */
+static int parse_room(ga_t *g, js_t *j)
+{
+	char key[64];
+	if (jexpect(j, '{')) return 1;
+	if (jpeek(j) == '}') { j->s++; return 0; }
+	for (;;) {
+		if (jstring(j, key, sizeof(key))) return 1;
+		if (jexpect(j, ':')) return 1;
+		if (!strcmp(key, "fill")) {
+			if (jexpect(j, '[')) return 1;
+			if (jpeek(j) == ']') j->s++;
+			else for (;;) {
+				if (parse_fill_row(g, j)) return 1;
+				if (jpeek(j) == ',') { j->s++; continue; }
+				if (jexpect(j, ']')) return 1;
+				break;
+			}
+		}
+		else {
+			if (jskip(j)) return 1;
+		}
+		if (jpeek(j) == ',') { j->s++; continue; }
+		return jexpect(j, '}');
+	}
+}
+
 /* acoustic.feeds[].directivity の値 -> バンド別の a[GA_NBAND] (D = a + (1-a) cos)。
  * 名前 (omni / subcardioid / cardioid / supercardioid / hypercardioid /
  * figure8)、数値 a (0..1)、またはバンド別の配列 (125 Hz .. 4 kHz の 6 値まで。
@@ -833,6 +917,10 @@ static int walk_acoustic(ga_t *g, js_t *j)
 			 * あればそちらが勝つ (JSON の並び順に依らない)。 */
 			if (jbool(j, &bv)) return 1;
 			if (!g->angle_dep_ga) g->angle_dep = bv;
+		}
+		else if (!strcmp(key, "room")) {
+			/* 直方体でない室 (ADR-0017)。キーが無ければ従来どおり直方体 */
+			if (parse_room(g, j)) return 1;
 		}
 		else if (!strcmp(key, "obstacles")) {
 			/* 障害物の材質 — acoustic 直下は FDTD と共有するキー (両ソルバーが
