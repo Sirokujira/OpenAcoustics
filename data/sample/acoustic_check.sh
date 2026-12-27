@@ -2082,6 +2082,29 @@ ga_run ga_diffr2 ga_diffr2.ofd ga_diffr2.ofdx && {
 		    "$(ga_mag "$d/upper.txt" $f)" 0.03
 	done
 }
+# 薄い衝立 : 稜線の間隔が 2 cm で、積分の山が細い尾根になる (導出は ga_diffr2_thin.ofd)
+half_plane() {   # half_plane <f> : 厚さ 0 の剛な半平面の GTD の振幅
+	awk -v f="$1" -v pi="$PI" 'BEGIN {
+		k = 2 * pi * f / 343; r0 = sqrt(10); r = 5;
+		a = atan2(3, 1); b = 2 * pi - atan2(4, 3);
+		D = (1 / cos((b - a) / 2) + 1 / cos((b + a) / 2)) / (2 * sqrt(2 * pi * k));
+		if (D < 0) D = -D;
+		printf "%.10e", D / (4 * pi * sqrt(r0 * r * (r0 + r))) }'
+}
+ga_run ga_diffr2_thin ga_diffr2_thin.ofd ga_diffr2_thin.ofdx && {
+	d="$WORK/ga_diffr2_thin"
+	dump "$d/rir.wav" > "$d/r.txt"
+	for f in 500 1000; do
+		chk "diffr2 thin screen $f Hz" "$(ga_mag "$d/r.txt" $f)" "$(half_plane $f)" 0.08
+	done
+	for f in 3600 3700 3800 3900 4000 4100 4200 4300 4400; do
+		echo "$(ga_mag "$d/r.txt" $f) $(half_plane $f)"
+	done | awk '
+		{ v = 20 * log($1 / $2) / log(10); if (NR == 1 || v > hi) hi = v; if (NR == 1 || v < lo) lo = v }
+		END { r = hi - lo; ok = (NR == 9 && r <= 0.5);
+		      printf "%-26s spread = %.3f dB -> %s (<= 0.5)\n", "diffr2 thin screen ripple", r, ok ? "OK" : "NG";
+		      exit ok ? 0 : 1 }' || status=1
+}
 # 相反性 : 音源と lower を入れ替える (5 mm 隣の upper は音源に近すぎるので外す)。すれすれの端が音源側に来るので、影の境界の
 # 山を積分の内側で解像する処理がどちらの向きにも効いていないと合わない
 if d2_run ga_d2_recip ga_diffr2 \

@@ -810,6 +810,16 @@ static void dif_spread(const ga_t *g, double *dif, double t, double a, double b,
 		}
 }
 
+/* 稜線の間の距離 m2 が外側の刻み h1 より短い所では、被積分関数は「相手の稜線の
+ * 最も近い点」に沿った細い尾根になり、z1 が 1 マス動くと山も一緒に動く。経路時間の
+ * z1 方向の変化は z2 を固定してではなく、尾根に沿って (z2 を最も近い点と一緒に
+ * 動かして) 測る。戻り値はその割合 : 刻みが細かい所 (m2 >> h1) では 0。これが
+ * 無いと、薄い衝立の回折の裾が刻みごとの段差でぎざぎざになる。 */
+static double ridge_shift(double h1, double m2)
+{
+	return h1 * h1 / (h1 * h1 + m2 * m2);
+}
+
 /* 稜線を面 surf[w] で鏡映する (位置・方向・角度の基準をすべて鏡映するので、鏡映した
  * 点のローカル座標は元の点の元の稜線に対する座標と同じ) */
 static void edge_mirror(const ga_t *g, const ga_edge_t *e, int w, ga_edge_t *o)
@@ -948,7 +958,7 @@ static int dif_integrate2(const ga_t *g, double *dif, const ga_edge_t *e1, const
 		grid_add(&in, zR, rR, GA_DIF2_WMIN);
 		for (y = 0.0; e2->len - y > 1e-12; ) {
 			double h2 = grid_step(&in, y), Z2[3], z2, zE, rE;
-			double m1, m2, m2b, m3, b1, b2, t;
+			double m1, m2, m2b, m3, b1, b2, t, d1, d2;
 			if (y + h2 > e2->len) h2 = e2->len - y;
 			z2 = y + 0.5 * h2;
 			y += h2;
@@ -963,8 +973,11 @@ static int dif_integrate2(const ga_t *g, double *dif, const ga_edge_t *e1, const
 			t = sdelay + (m1 + m2 + m3) / GA_C0;
 			if (t >= g->duration) continue;
 			/* 経路時間の z1, z2 方向の変化量 (マスの幅ぶん) */
-			dif_spread(g, dif, t, fabs(m1p + (z1 - zE) / m2) * h1 / GA_C0,
-			           fabs((z2 - zF) / m2 + (z2 - zR) / m3) * h2 / GA_C0,
+			d1 = m1p + (z1 - zE) / m2;
+			d2 = (z2 - zF) / m2 + (z2 - zR) / m3;
+			dif_spread(g, dif, t,
+			           fabs(d1 + ridge_shift(h1, m2) * o1.dz * d2) * h1 / GA_C0,
+			           fabs(d2) * h2 / GA_C0,
 			           coef * b1 * b2 / (m1 * m2 * m3) * h1 * h2, nlo, nhi);
 			any = 1;
 		}
@@ -1220,7 +1233,7 @@ static int dif_integrate_gap(const ga_t *g, double *dif, const ga_edge_t *e1,
 			wedge_set(&wa, e1->nu, thS, th);
 		for (y = 0.0; e2->len - y > 1e-12; ) {
 			double h2 = grid_step(&in, y), Z2[3], Z2m[3], z2, zE, rE, thE;
-			double m1, m2, m2b, m3, b1, b2, t, v;
+			double m1, m2, m2b, m3, b1, b2, t, v, d1, d2;
 			int g2;
 			if (y + h2 > e2->len) h2 = e2->len - y;
 			z2 = y + 0.5 * h2;
@@ -1240,8 +1253,11 @@ static int dif_integrate_gap(const ga_t *g, double *dif, const ga_edge_t *e1,
 			v = coef * b1 * b2 / (m1 * m2 * m3) * h1 * h2;
 			if (g1) v *= 0.5;
 			if (g2) v *= 0.5;
-			dif_spread(g, dif, t, fabs(m1p + (z1 - zE) / m2) * h1 / GA_C0,
-			           fabs((z2 - zF) / m2 + (z2 - zR) / m3) * h2 / GA_C0, v, nlo, nhi);
+			d1 = m1p + (z1 - zE) / m2;
+			d2 = (z2 - zF) / m2 + (z2 - zR) / m3;
+			dif_spread(g, dif, t,
+			           fabs(d1 + ridge_shift(h1, m2) * o1.dz * d2) * h1 / GA_C0,
+			           fabs(d2) * h2 / GA_C0, v, nlo, nhi);
 			any = 1;
 		}
 	}
