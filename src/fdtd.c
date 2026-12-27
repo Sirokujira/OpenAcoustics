@@ -456,8 +456,10 @@ static void fd_log(ac_t *ac, const char *what, int idx,
  *   (ma' = ma + rho c m / dt、kappa = rho c k) から
  *   v+ = A v- -/+ B p - C psi、A = (ma' - Z_R/2 - kappa dt/4)/den、
  *   B = 1/den、C = kappa/den、den = ma' + Z_R/2 + kappa dt/4。
+ * zs はインピーダンスに掛ける倍率 (室の一部の傾いた面の面積の補正 —
+ * fill_slope。外壁と普通の障害物は 1 で、結果はビット一致)。
  * 戻り値 1 = 剛 (更新しない — 厳密に無損失)。 */
-static int bnd_coeffs(const ac_t *ac, double a, const ac_fdfit_t *fit,
+static int bnd_coeffs(const ac_t *ac, double a, const ac_fdfit_t *fit, double zs,
                       double *Zo, double *A, double *B, double *C, double *zeta)
 {
 	const double c = AC_C0, rho = AC_RHO0;
@@ -469,10 +471,10 @@ static int bnd_coeffs(const ac_t *ac, double a, const ac_fdfit_t *fit,
 	}
 	ma = rho * ac->dx / (2.0 * ac->dt);
 	if (fit && fit->model != 0) {
-		double kap = rho * c * fit->k, den;
-		ma += rho * c * fit->m / ac->dt;
-		Z = rho * c * fit->r;
-		*zeta = fit->r;
+		double kap = rho * c * fit->k * zs, den;
+		ma += rho * c * fit->m * zs / ac->dt;
+		Z = rho * c * fit->r * zs;
+		*zeta = fit->r * zs;
 		*Zo = Z;
 		den = ma + Z / 2.0 + kap * ac->dt / 4.0;
 		*A = (ma - Z / 2.0 - kap * ac->dt / 4.0) / den;
@@ -482,17 +484,119 @@ static int bnd_coeffs(const ac_t *ac, double a, const ac_fdfit_t *fit,
 	}
 	if (ac->angle_dep) {
 		double amax = ac_alpha_stat(ac_zeta_from_alpha(2.0));
-		*zeta = ac_zeta_from_alpha((a > amax) ? amax : a);
+		*zeta = ac_zeta_from_alpha((a > amax) ? amax : a) * zs;
 		Z = rho * c * *zeta;
 	}
 	else {
 		double s = sqrt(1.0 - ((a > 1.0) ? 1.0 : a));
-		Z = rho * c * (1.0 + s) / (1.0 - s + 1e-300);
+		Z = rho * c * (1.0 + s) / (1.0 - s + 1e-300) * zs;
 		*zeta = Z / (rho * c);
 	}
 	*Zo = Z;
 	*A = (ma - Z / 2.0) / (ma + Z / 2.0);
 	*B = 1.0 / (ma + Z / 2.0);
+	return 0;
+}
+
+/* ── 直方体でない室 (acoustic.room.fill) ─────────────────────────
+ *
+ * 傾いた面を格子で表すと階段になり、階段の面積は本来の
+ * s = |n_x| + |n_y| + |n_z| 倍になる (n は面の単位法線。45 度で 1.414 —
+ * 格子を細かくしても減らない)。その全部に吸音が付くと吸いすぎるので、
+ * 埋め草の面ではインピーダンスを s 倍して、面積あたりの吸音を本来の値に
+ * 揃える (アドミタンス x 面積 = 一定)。レベルはこれで揃うが、階段の凹凸
+ * そのものの影響は残る。
+ *
+ * fill_slope : 埋め草 g と流体の間の、軸 ax に垂直な格子面 (剛体側が負なら
+ * sg = -1) が表している面の s。(i, j, k) は正の側のセル。三角柱の底面と直方体は
+ * 軸平行なので 1。側面は、格子面と同じ側を向くもののうち、流体セルの中心が
+ * 最も外にある (= そのセルを室の中に残している) ものを選ぶ。 */
+static double fill_slope(const ac_t *ac, int g, int ax, int sg, int i, int j, int k)
+{
+	const ac_geom_t *o = &ac->geom[g];
+	const int own = o->shape - 31;
+	double P[3], pu, pw, best = -1e300, s = 1.0, cx, cy;
+	int u, w, e;
+	if (o->shape < 31 || o->shape > 33 || ax == own) return 1.0;
+	u = (own + 1) % 3; w = (own + 2) % 3;
+	P[0] = ac->x0 + (i + 0.5) * ac->dx;
+	P[1] = ac->y0 + (j + 0.5) * ac->dx;
+	P[2] = ac->z0 + (k + 0.5) * ac->dx;
+	if (sg > 0) P[ax] -= ac->dx;            /* 剛体が正の側 : 流体は負の側のセル */
+	pu = P[u]; pw = P[w];
+	cx = (o->g[2] + o->g[3] + o->g[4]) / 3.0;
+	cy = (o->g[5] + o->g[6] + o->g[7]) / 3.0;
+	for (e = 0; e < 3; e++) {
+		const double au = o->g[2 + e], aw = o->g[5 + e];
+		const double bu = o->g[2 + (e + 1) % 3], bw = o->g[5 + (e + 1) % 3];
+		double nu = bw - aw, nw = au - bu, l = sqrt(nu * nu + nw * nw), d, na;
+		if (l <= 0.0) continue;
+		nu /= l; nw /= l;
+		if ((cx - au) * nu + (cy - aw) * nw > 0.0) { nu = -nu; nw = -nw; }
+		na = (ax == u) ? nu : nw;
+		if (-sg * na < 1e-9) continue;      /* 流体の側を向いていない面 */
+		d = (pu - au) * nu + (pw - aw) * nw;
+		if (d > best) { best = d; s = fabs(nu) + fabs(nw); }
+	}
+	return s;
+}
+
+/* 埋め草を除いた室の容積・表面積と、等価吸音面積 *absorb (sum alpha A) を格子の
+ * 上で数える。傾いた面は階段の面積を fill_slope で割り戻す。計算時間の決定と
+ * metadata に使う (音場の計算には使わない) */
+static int fill_measure(ac_t *ac, double *absorb)
+{
+	const int nx = ac->nx, ny = ac->ny, nz = ac->nz;
+	const double da = ac->dx * ac->dx;
+	unsigned short *own;
+	double vol = 0.0, area = 0.0, sum = 0.0;
+	int n, i, j, k, ax;
+	own = (unsigned short *)calloc((size_t)nx * ny * nz, sizeof(unsigned short));
+	if (!own) {
+		ac_err(ac, "out of memory (room fill map)");
+		return 1;
+	}
+	for (n = 0; n < ac->ngeom; n++) {
+		int r[6];
+		if (!ac->fill_role[n] || !geom_irange(ac, &ac->geom[n], r)) continue;
+		for (k = r[4]; k <= r[5]; k++)
+			for (j = r[2]; j <= r[3]; j++)
+				for (i = r[0]; i <= r[1]; i++)
+					if (geom_marks(ac, &ac->geom[n], r, i, j, k))
+						own[((size_t)k * ny + j) * nx + i] = (unsigned short)(n + 1);
+	}
+	for (k = 0; k < nz; k++)
+		for (j = 0; j < ny; j++)
+			for (i = 0; i < nx; i++) {
+				const size_t c = ((size_t)k * ny + j) * nx + i;
+				const int pos[3] = { i, j, k }, dim[3] = { nx, ny, nz };
+				const size_t step[3] = { 1, (size_t)nx, (size_t)nx * ny };
+				if (!own[c]) vol += da * ac->dx;
+				for (ax = 0; ax < 3; ax++) {
+					if (pos[ax] == 0 && !own[c]) {
+						area += da; sum += da * ac->alpha[2 * ax];
+					}
+					if (pos[ax] == dim[ax] - 1 && !own[c]) {
+						area += da; sum += da * ac->alpha[2 * ax + 1];
+					}
+					if (pos[ax] > 0 && !own[c] != !own[c - step[ax]]) {
+						const int g = (own[c] ? own[c] : own[c - step[ax]]) - 1;
+						const double a = da / fill_slope(ac, g, ax, own[c] ? 1 : -1,
+						                                 i, j, k);
+						area += a;
+						sum += a * ac->gvox[g].alpha;
+					}
+				}
+			}
+	free(own);
+	if (!(vol > 0.0)) {
+		ac_err(ac, "acoustic.room.fill leaves no room: the filled part covers the "
+		       "whole mesh range");
+		return 1;
+	}
+	ac->room_vol = vol;
+	ac->room_area = area;
+	*absorb = sum;
 	return 0;
 }
 
@@ -615,6 +719,38 @@ int ac_setup(ac_t *ac)
 			return 1;
 		}
 	}
+	/* 直方体でない室 : 埋め草の材質は role の壁と同じ (obstacles の行が優先) */
+	if (ac->nfill > 0 && !ac->obs_has) {
+		ac->obs_has = (unsigned char *)calloc((size_t)ac->ngeom, 1);
+		ac->obs_bands = (double *)calloc((size_t)ac->ngeom * AC_NBAND_OFDX,
+		                                 sizeof(double));
+		if (!ac->obs_has || !ac->obs_bands) {
+			ac_err(ac, "out of memory (acoustic.room.fill, %d geometries)",
+			       ac->ngeom);
+			return 1;
+		}
+	}
+	for (n = 0; n < ac->ngeom && ac->nfill > 0; n++) {
+		static const int role_wall[5] = { 0, AC_ZP, AC_YM, AC_XM, AC_ZM };
+		const ac_geom_t *o = &ac->geom[n];
+		double lo[3], hi[3];
+		int b;
+		if (!ac->fill_role[n]) continue;
+		if ((o->shape != 1 && (o->shape < 31 || o->shape > 33)) ||
+		    !geom_aabb(o, lo, hi) || ac->ngeom > 65535) {
+			ac_err(ac, ".ofdx acoustic.room.fill: geometry #%d (shape %d) cannot "
+			       "be a part of the room boundary — only boxes (shape 1) and "
+			       "triangular prisms (shape 31..33) with a positive volume",
+			       n + 1, o->shape);
+			return 1;
+		}
+		if (!ac->obs_has[n]) {
+			ac->obs_has[n] = 1;
+			for (b = 0; b < AC_NBAND_OFDX; b++)
+				ac->obs_bands[(size_t)n * AC_NBAND_OFDX + b] =
+					ac->alpha_bands[role_wall[ac->fill_role[n]]][b];
+		}
+	}
 	for (n = 0; n < ac->ngeom; n++) {
 		double sum = 0.0;
 		int b;
@@ -633,6 +769,16 @@ int ac_setup(ac_t *ac)
 	area = ac->alpha[AC_XM] * ly * lz + ac->alpha[AC_XP] * ly * lz
 	     + ac->alpha[AC_YM] * lx * lz + ac->alpha[AC_YP] * lx * lz
 	     + ac->alpha[AC_ZM] * lx * ly + ac->alpha[AC_ZP] * lx * ly;
+	if (ac->nfill > 0) {
+		const double box = vol;
+		if (fill_measure(ac, &area)) return 1;
+		vol = ac->room_vol;
+		ac_log(ac, "room: %d filled part(s) removed from the mesh box — V = %.6g "
+		       "m^3 (box %.6g), S = %.6g m^2 (counted on the grid, slanted faces "
+		       "corrected for the staircase)", ac->nfill, vol, box, ac->room_area);
+		ac_log(ac, "room: the impedance of slanted parts is scaled by |nx|+|ny|+|nz| "
+		       "so that the staircase does not absorb more than the true area");
+	}
 	ac->tsab = (area > 1e-12) ? AC_SABINE_COEF * vol / area : -1.0;
 	tsolve = (ac->tsab > 0.0) ? 1.5 * ac->tsab : AC_TMAX;
 	if (tsolve < AC_TMIN) tsolve = AC_TMIN;
@@ -724,7 +870,7 @@ int ac_setup(ac_t *ac)
 	for (w = 0; w < AC_NWALL; w++) {
 		/* 剛壁 (alpha = 0) は更新なし (v ≡ 0) — 厳密に無損失 */
 		fd_fit(ac, ac->alpha_bands[w], &ac->wfd[w]);
-		ac->wrigid[w] = bnd_coeffs(ac, ac->alpha[w], &ac->wfd[w], &ac->wZ[w],
+		ac->wrigid[w] = bnd_coeffs(ac, ac->alpha[w], &ac->wfd[w], 1.0, &ac->wZ[w],
 		                           &ac->wA[w], &ac->wB[w], &ac->wC[w],
 		                           &ac->wzeta[w]);
 		ac_log(ac, "wall %d (%s): alpha = %.4g (mean of %d band(s), "
@@ -909,6 +1055,8 @@ int ac_setup(ac_t *ac)
 								      : (ax == 1) ? ((size_t)k * (ny + 1) + j) * nx + i
 								                  : ((size_t)k * ny + j) * nx + i;
 								bnd_coeffs(ac, ac->gvox[g].alpha, &ac->gvox[g].fd,
+								           (ac->fill_role && ac->fill_role[g])
+								             ? fill_slope(ac, g, ax, sg, i, j, k) : 1.0,
 								           &Zd, &o->A, &o->B, &o->C, &zd);
 								ac->gvox[g].nface++;
 							}
@@ -934,7 +1082,7 @@ int ac_setup(ac_t *ac)
 		ac_gvox_t *gv = &ac->gvox[n];
 		double Zd, Ad, Bd, Cd;
 		if (!ac->obs_has || !ac->obs_has[n]) continue;
-		bnd_coeffs(ac, gv->alpha, &gv->fd, &Zd, &Ad, &Bd, &Cd, &gv->zeta);
+		bnd_coeffs(ac, gv->alpha, &gv->fd, 1.0, &Zd, &Ad, &Bd, &Cd, &gv->zeta);
 		ac_log(ac, "obstacle #%d (shape %d): alpha = %.4g (mean of %d band(s), "
 		       "<= %.4g Hz), zeta = %.4g -> %s, %ld fluid faces", n + 1,
 		       ac->geom[n].shape, gv->alpha, ac->alpha_nband, ac->alpha_band_hi,
@@ -1323,6 +1471,7 @@ void ac_free(ac_t *ac)
 {
 	free(ac->geom);  ac->geom = NULL;
 	free(ac->gvox);  ac->gvox = NULL;
+	free(ac->fill_role); ac->fill_role = NULL;
 	free(ac->obs_has); ac->obs_has = NULL;
 	free(ac->obs_bands); ac->obs_bands = NULL;
 	free(ac->oface); ac->oface = NULL;

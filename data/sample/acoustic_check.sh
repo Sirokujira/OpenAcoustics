@@ -61,6 +61,10 @@
 #      障害物の面での反射を含む
 #      経路 = 床の計算 / 鏡像音源、別々の障害物の間 (平行・ねじれの GTD、
 #      連続性、床の鏡映、反射板の端)、衝立の上端と同じ高さの音源・受音点、面の上に立つ壁の遮蔽、床を突き抜けた衝立
+#  (Q) 直方体でない室 (acoustic.room.fill、両ソルバー) : 45 度回した直方体の室 =
+#      軸に沿った室 (容積・表面積・有効帯域・早期反射 / FDTD のレベル ±1 dB)、
+#      片流れ・切妻・扇形・L 字の容積と表面積が閉形式と一致、直方体で埋めた
+#      室 = 小さい室 (FDTD はビット一致)、不正な指定は非零終了
 #  (L) バンド別の散乱係数 (scattering の配列指定) : s_b = 0 のバンドの DFT が
 #      閉形式 |A0 e^{-iwt0} + A1 e^{-iwt1}| と ±1% (そのバンドは鏡面が
 #      減らず拡散も混ざらない)、3 つの指定経路 (absorption 行 / 室既定 /
@@ -2333,6 +2337,107 @@ if plate_run ga_gap_pa 18.567428571 19.267428571 && plate_run ga_gap_pb 18.57542
 else
 	say_ng "gap reflector end" " (solver failed)"
 fi
+
+echo "--- (Q) non-rectangular room (acoustic.room.fill, both solvers)"
+# 直方体の余りを「室の一部」の障害物で埋めた室。導出は room_rot.ofd
+json_num() {   # json_num <metadata.json> <キー> : 最初に現れる "キー": 数値 ("[" は飛ばす)
+	awk -v k="\"$2\": " '{ i = index($0, k); if (i) { s = substr($0, i + length(k)); gsub(/^\[/, "", s);
+		sub(/[,}\] \r].*/, "", s); print s; exit } }' "$1"
+}
+ga_run room_rot_g room_rot.ofd room_rot.ofdx && ga_run room_rot_ga room_rot_ga.ofd room_rot_ga.ofdx && {
+	d="$WORK/room_rot_g"; e="$WORK/room_rot_ga"
+	chk "room rot GA volume" "$(json_num "$d/metadata.json" volume_m3)" 16 1e-6
+	chk "room rot GA surface" "$(json_num "$d/metadata.json" surface_m2)" 38.627416998 1e-6
+	chk "room rot GA band lo" "$(json_num "$d/metadata.json" valid_band_hz)" \
+	    "$(json_num "$e/metadata.json" valid_band_hz)" 1e-5
+	dump "$d/rir.wav" | awk 'NR <= 720' > "$d/r.txt"
+	dump "$e/rir.wav" | awk 'NR <= 720' > "$e/r.txt"
+	rel_l2 "room rot GA early" "$e/r.txt" "$d/r.txt" 1e-5
+}
+room_energy() {   # room_energy <dir> : 受音点 8 点の 150..420 Hz のエネルギーの和
+	_fs=$(json_num "$1/metadata.json" sample_rate)
+	for _r in rir.wav rir_r2.wav rir_r3.wav rir_r4.wav rir_r5.wav rir_r6.wav rir_r7.wav rir_r8.wav; do
+		dump "$1/$_r" | awk -v fs="$_fs" -v pi="$PI" '
+			{ s[NR-1] = $1; n = NR }
+			END { for (f = 150; f <= 420; f += 10) { w = 2 * pi * f / fs; c = 2 * cos(w); a = b = 0;
+			        for (i = 0; i < n; i++) { t = s[i] + c * a - b; b = a; a = t }
+			        e += a * a + b * b - c * a * b }
+			      printf "%.10e\n", e }'
+	done | awk '{ s += $1 } END { printf "%.10e", s }'
+}
+run_case room_rot room_rot.ofd room_rot.ofdx && run_case room_rot_box room_rot_box.ofd room_rot_box.ofdx && {
+	awk -v a="$(room_energy "$WORK/room_rot")" -v e="$(room_energy "$WORK/room_rot_box")" 'BEGIN {
+		d = 10 * log(a / e) / log(10); ok = (d > -1 && d < 1);
+		printf "%-26s %+.2f dB -> %s (|d| <= 1 dB)\n", "room rot FDTD level", d, ok ? "OK" : "NG"; exit ok ? 0 : 1 }' || status=1
+}
+# 容積・表面積 : 10 x 8 x 5 m の余りを埋めた 4 つの形を閉形式と比べる (幾何音響は
+# 多角形から厳密、FDTD は格子で数えるので ±1.5 %)
+#   片流れ : 天井が z = 5 -> 3 (x = 0 -> 10)   V = 320、S = 184 + 8 hypot(10, 2) + 40
+#   切妻   : 棟 y = 4, z = 5、軒 z = 3         V = 320、S = 204 + 20 hypot(4, 2)
+#   扇形   : 幅 4 -> 8 (x = 0 -> 10)           V = 300、S = 180 + 10 hypot(10, 2)
+#   L 字   : 重なり合う 2 つの直方体で隅を埋める V = 340、S = 316
+shape_run() {   # shape_run <名前> <geometry 行 1> <行 2 または ''> <role> <V> <S>
+	_d="$WORK/room_$1"; mkdir -p "$_d/ga" "$_d/fd"
+	{ printf 'OpenFDTD 4 2\ntitle = room %s\nxmesh = 0 50 10\nymesh = 0 40 8\nzmesh = 0 25 5\n' "$1"
+	  printf 'geometry = 1 %s\n' "$2"
+	  if [ -n "$3" ]; then printf 'geometry = 1 %s\n' "$3"; fi
+	  printf 'feed = z 5 4 1 1 0 50\npoint = z 6 4.5 1.2\nend\n'; } > "$_d/ga/a.ofd"
+	_f="{ \"geometry\": 1, \"role\": $4 }"
+	if [ -n "$3" ]; then _f="$_f, { \"geometry\": 2, \"role\": $4 }"; fi
+	printf '{ "acoustic": { "room": { "fill": [ %s ] }, "ga": { "rays": 100, "duration_s": 0.05 } } }\n' "$_f" > "$_d/ga/a.ofdx"
+	cp "$_d/ga/a.ofd" "$_d/ga/a.ofdx" "$_d/fd/"
+	if "$GA_SOLVER" "$_d/ga" > /dev/null 2>&1 && "$SOLVER" "$_d/fd" > /dev/null 2>&1; then
+		chk "room $1 GA V" "$(json_num "$_d/ga/metadata.json" volume_m3)" "$5" 1e-6
+		chk "room $1 GA S" "$(json_num "$_d/ga/metadata.json" surface_m2)" "$6" 1e-6
+		chk "room $1 FDTD V" "$(json_num "$_d/fd/metadata.json" volume_m3)" "$5" 0.015
+		chk "room $1 FDTD S" "$(json_num "$_d/fd/metadata.json" surface_m2)" "$6" 0.015
+	else
+		say_ng "room $1" " (solver failed)"
+	fi
+}
+shape_run shed "32 0 8 5 5 3 0 10 10" "" 1 320 305.584312220
+shape_run gable "31 0 10 0 0 4 3 5 5" "31 0 10 8 8 4 3 5 5" 1 320 293.442719100
+shape_run fan "33 0 5 0 10 0 0 0 2" "33 0 5 0 10 0 8 8 6" 2 300 281.980390272
+shape_run Lshape "1 6 9 5 8 0 5" "1 7 10 5 8 0 5" 3 340 316
+# 直方体で埋めた室 = 小さい直方体の室 : FDTD はビット一致、幾何音響は 1e-6
+# (壁ごとに違う吸音率。埋めた側は role 3 = 後壁の吸音率になる)
+fillbox() {   # fillbox <dir> <xmesh> <geometry 行 または ''> <room キー または ''>
+	mkdir -p "$WORK/$1/fd" "$WORK/$1/ga"
+	{ printf 'OpenFDTD 4 2\ntitle = box\nxmesh = 0 %s\nymesh = 0 20 4\nzmesh = 0 15 3\n' "$2"
+	  if [ -n "$3" ]; then printf 'geometry = 1 %s\n' "$3"; fi
+	  printf 'feed = z 1.1 1.3 1.1 1 0 50\npoint = z 3.7 2.9 1.5\nend\n'; } > "$WORK/$1/fd/a.ofd"
+	printf '{ "acoustic": { %s "absorption": [ { "role": 1, "alpha": [0.2] }, { "role": 2, "alpha": [0.1] }, { "role": 3, "alpha": [0.4] }, { "role": 4, "alpha": [0.3] } ], "ga": { "rays": 3000, "scattering": 0.2 } } }\n' \
+	    "$4" > "$WORK/$1/fd/a.ofdx"
+	cp "$WORK/$1/fd/a.ofd" "$WORK/$1/fd/a.ofdx" "$WORK/$1/ga/"
+	"$SOLVER" "$WORK/$1/fd" > /dev/null 2>&1 && "$GA_SOLVER" "$WORK/$1/ga" > /dev/null 2>&1
+}
+if fillbox room_small "24 4.8" "" "" &&
+   fillbox room_filled "30 6" "1 4.8 6 0 4 0 3" '"room": { "fill": [ { "geometry": 1, "role": 3 } ] },'; then
+	if cmp -s "$WORK/room_small/fd/rir.wav" "$WORK/room_filled/fd/rir.wav"; then
+		say_ok "room box fill FDTD" " (小さい室とビット一致)"
+	else
+		say_ng "room box fill FDTD"
+	fi
+	dump "$WORK/room_small/ga/rir.wav" > "$WORK/room_small/r.txt"
+	dump "$WORK/room_filled/ga/rir.wav" > "$WORK/room_filled/r.txt"
+	rel_l2 "room box fill GA" "$WORK/room_small/r.txt" "$WORK/room_filled/r.txt" 1e-6
+else
+	say_ng "room box fill" " (solver failed)"
+fi
+# 異常系 : role なし・存在しない番号・使えない形状 (楕円体)・室が残らない。両ソルバー
+_bad=0
+for _c in 'norole|1 4.8 6 0 4 0 3|{ "geometry": 1 }' 'noindex|1 4.8 6 0 4 0 3|{ "geometry": 2, "role": 3 }' \
+          'ellipsoid|2 5 6 0 4 0 3|{ "geometry": 1, "role": 3 }' 'full|1 0 6 0 4 0 3|{ "geometry": 1, "role": 3 }'; do
+	_n=${_c%%|*}; _r=${_c#*|}; _g=${_r%%|*}; _k=${_r#*|}
+	if fillbox "room_bad_$_n" "30 6" "$_g" "\"room\": { \"fill\": [ $_k ] },"; then _bad=1; fi
+	for _s in "$SOLVER|fd" "$GA_SOLVER|ga"; do
+		if "${_s%|*}" "$WORK/room_bad_$_n/${_s#*|}" > /dev/null 2> "$WORK/room_bad_$_n/err.txt" ||
+		   ! grep -q "acoustic.room.fill" "$WORK/room_bad_$_n/err.txt"; then
+			_bad=1; echo "  $_n (${_s#*|}): not refused with a reason" >&2
+		fi
+	done
+done
+if [ "$_bad" -eq 0 ]; then say_ok "room fill bad input exit" " (4 通り x 2 本、理由つき)"; else say_ng "room fill bad input exit"; fi
 
 echo "--- (F) ga determinism (bit-identical reruns and thread invariance)"
 # 乱数生成器を使わない (レイ方向は球面フィボナッチ格子、拡散反射の抽選は

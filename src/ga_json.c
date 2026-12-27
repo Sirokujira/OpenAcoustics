@@ -85,6 +85,19 @@ int ga_write_metadata(ga_t *g)
 	fprintf(fp, "  },\n");
 	fprintf(fp, "  \"room\": { \"volume_m3\": %.10g, \"surface_m2\": %.10g },\n",
 	        g->vol, g->area);
+	if (g->nfill > 0) {        /* 直方体でない室 (追加キー) : 埋め草の一覧 */
+		int n, first = 1;
+		fprintf(fp, "  \"room_fill\": [\n");
+		for (n = 0; n < g->ngeom; n++) {
+			const ga_geom_t *o = &g->geom[n];
+			if (!o->fill_role) continue;
+			fprintf(fp, "%s    { \"geometry\": %d, \"role\": %d, "
+			        "\"exposed_area_m2\": %.10g }", first ? "" : ",\n", n + 1,
+			        o->fill_role, o->fill_area);
+			first = 0;
+		}
+		fprintf(fp, "\n  ],\n");
+	}
 	fprintf(fp, "  \"sample_rate\": %d,\n", GA_FS);
 	fprintf(fp, "  \"duration_s\": %.10g,\n", g->duration);
 	fprintf(fp, "  \"steps\": %d,\n", g->nsamples);

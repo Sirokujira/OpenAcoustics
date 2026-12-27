@@ -232,6 +232,21 @@ int ga_setup(ga_t *g)
 		       "and reflect rays.", g->ngeom, nmat);
 	}
 
+	/* ── 直方体でない室 : 埋め草を除いた容積と表面積 (ga_room.c) ── */
+	for (n = 0; n < g->ngeom; n++) {
+		const ga_geom_t *o = &g->geom[n];
+		if (!o->fill_role) continue;
+		if (!o->ok || (o->shape != 1 && (o->shape < 31 || o->shape > 33))) {
+			ga_err(g, ".ofdx acoustic.room.fill: geometry #%d (shape %d) cannot "
+			       "be a part of the room boundary — only boxes (shape 1) and "
+			       "triangular prisms (shape 31..33) with a positive volume",
+			       n + 1, o->shape);
+			return 1;
+		}
+	}
+	if (ga_room_measure(g, swall)) return 1;
+	stot = g->area;
+
 	/* ── 使用する音源集合 (複数音源の契約 : ADR-0010) ──
 	 * 既定は feed #1 のみ (従来動作と完全一致)。multi_source なら全 feed を
 	 * 強度 1 で t = 0 に同時発火し、RIR は重ね合わせになる (1/N 正規化なし)。 */
@@ -360,6 +375,27 @@ int ga_setup(ga_t *g)
 			g->alpha[w][b] = a;
 			g->refl[w][b] = sqrt(1.0 - a);
 		}
+
+	/* ── 埋め草の材質 : role の壁と同じ吸音率・散乱係数 (obstacles の行が優先) ── */
+	for (n = 0; n < g->ngeom; n++) {
+		static const int role_wall[5] = { 0, GA_ZP, GA_YM, GA_XM, GA_ZM };
+		ga_geom_t *o = &g->geom[n];
+		if (!o->fill_role) continue;
+		w = role_wall[o->fill_role];
+		if (!o->has_mat) {
+			o->has_mat = 1;
+			for (b = 0; b < GA_NBAND; b++) {
+				o->mat_alpha[b] = g->alpha[w][b];
+				o->mat_scatter[b] = g->wall_scatter[w][b];
+			}
+			if (g->wall_scatter[w][0] < 0.0) o->mat_scatter[0] = -1.0;
+		}
+		ga_log(g, "room: geometry #%d is a part of the room boundary (role %d), "
+		       "exposed area %.6g m^2, alpha = [%.4g %.4g %.4g %.4g %.4g %.4g %.4g]",
+		       n + 1, o->fill_role, o->fill_area, o->mat_alpha[0], o->mat_alpha[1],
+		       o->mat_alpha[2], o->mat_alpha[3], o->mat_alpha[4], o->mat_alpha[5],
+		       o->mat_alpha[6]);
+	}
 
 	/* ── 反射面リスト : 室の 6 面 + 障害物の面 ──
 	 * 箱は軸平行の 6 面、多面体は面ごとに一般の平面多角形、曲面は材質だけを
@@ -549,7 +585,7 @@ int ga_setup(ga_t *g)
 	else
 		ga_log(g, "air absorption disabled (.ofdx acoustic.ga.air_absorption = false)");
 
-	/* ── 残響時間の推定 (バンド別)。障害物は算入しない (室のみの推定値で、
+	/* ── 残響時間の推定 (バンド別)。障害物は算入しない (室と埋め草だけの推定値で、
 	 * 計算時間の決定と metrics の参考値にしか使わない — 実際の減衰は
 	 * 光線追跡の結果そのもの) ──
 	 *   Eyring : T = 0.161 V / (-S ln(1 - alpha_mean) + 4 m V)
@@ -559,6 +595,8 @@ int ga_setup(ga_t *g)
 	for (b = 0; b < GA_NBAND; b++) {
 		double sa = 0.0, amean, den_e, den_s, air4;
 		for (w = 0; w < GA_NWALL; w++) sa += swall[w] * g->alpha[w][b];
+		for (n = 0; n < g->ngeom; n++)
+			if (g->geom[n].fill_role) sa += g->geom[n].fill_area * g->geom[n].mat_alpha[b];
 		amean = sa / stot;
 		air4 = 4.0 * g->air_e[b] * g->vol;
 		if (amean >= 1.0 - 1e-12) {
