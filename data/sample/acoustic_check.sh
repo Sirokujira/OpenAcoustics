@@ -885,6 +885,21 @@ fd_dirpat() {
 			printf "%.6f", mx
 		}'
 }
+# 到達時刻 : 受音点 $2 の波形が s'(t - r/c) になる時刻と r/c の差 [標本]。時間軸は
+# metadata の first_sample_time_s から始まる。s' は t0 について偶関数で中心が負
+# なので、-X(f) の位相がそのまま到達時刻 t0 + r/c になる
+fd_arrival() {   # fd_arrival <case dir> <受音点の列ファイル> <r [m]>
+	_t0=$(sed -n 's/.*"t0_s": \([0-9.eE+-]*\).*/\1/p' "$1/metadata.json")
+	_sg=$(sed -n 's/.*"sigma_s": \([0-9.eE+-]*\).*/\1/p' "$1/metadata.json")
+	_fs=$(sed -n 's/.*"sample_rate": \([0-9]*\).*/\1/p' "$1/metadata.json")
+	_ts=$(sed -n 's/.*"first_sample_time_s": \([0-9.eE+-]*\).*/\1/p' "$1/metadata.json")
+	awk -v t0="$_t0" -v sg="$_sg" -v fs="$_fs" -v ts="$_ts" -v r="$3" -v pi="$PI" '
+		BEGIN { c = 343.0; w = 2 * pi * c / 200; tc = t0 + r / c }
+		{ t = (NR - 1) / fs + ts
+		  if (t > tc - 4 * sg && t < tc + 4 * sg) {
+			xr -= $1 * cos(w * (t - tc)); xi += $1 * sin(w * (t - tc)) } }
+		END { if (ts == "") ts = 0; printf "%.4f", -atan2(xi, xr) / w * fs }' "$1/p$2.txt"
+}
 run_case directivity directivity.ofd directivity.ofdx && {
 	chkabs "fdtd figure8 pattern" "$(fd_dirpat "$WORK/directivity" 0 1 1 1)" 0 0.01 "(max diff)"
 	grep -Fq '"directivity_a": 0, "aim": [0.5773502692, 0.5773502692, 0.5773502692]' \
@@ -901,6 +916,9 @@ sed 's/"directivity": "figure8", "aim": \[1, 1, 1\]/"directivity": [0.5, 0, 0, 0
 	"$SRC/directivity.ofdx" > "$WORK/directivity_band/directivity.ofdx"
 if "$SOLVER" "$WORK/directivity_band" > /dev/null 2>&1; then
 	chkabs "fdtd in-band cardioid" "$(fd_dirpat "$WORK/directivity_band" 0.5 1 0 0)" 0 0.01 "(max diff)"
+	# 真横 (#3、近接場の項が 0 で単極だけ) の到達時刻 = r/c。記録の添字を
+	# そのまま時刻にすると -1.5 標本ずれる
+	chkabs "fdtd arrival time" "$(fd_arrival "$WORK/directivity_band" 3 100)" 0 0.1 samples
 else
 	say_ng "fdtd in-band cardioid" " (solver failed)"
 fi
