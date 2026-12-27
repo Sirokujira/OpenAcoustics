@@ -215,6 +215,8 @@ int ga_write_metadata(ga_t *g)
 	fprintf(fp, "  \"diffraction_order\": %d,\n", g->diffraction ? g->diffraction_order : 0);
 	fprintf(fp, "  \"diffraction_between_obstacles\": %s,\n",
 	        (g->diffraction && g->diffraction_order >= 2 && g->diffraction_gap) ? "true" : "false");
+	if (g->diffraction && g->diffraction_order >= 3)
+		fprintf(fp, "  \"diffraction_reflections\": %d,\n", g->diffraction_refl);
 	fprintf(fp, "  \"diffraction_edges\": %d,\n", g->nedge);
 	fprintf(fp, "  \"diffraction_edges_on_walls\": %d,\n", g->nedge_wall);
 	/* 障害物の形状モデル (追加キー) : 全 shape を形状どおりに扱う

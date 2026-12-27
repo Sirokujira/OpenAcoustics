@@ -1,4 +1,4 @@
-/* ga_diffr.c — 障害物の稜線からのエッジ回折 (Biot–Tolstoy–Medwin、1 次・2 次)
+/* ga_diffr.c — 障害物の稜線からのエッジ回折 (Biot–Tolstoy–Medwin、1 次〜4 次)
  *
  * .ofdx の acoustic.ga.diffraction = true で有効 (既定 false = 従来どおり
  * 回折なし — rir.wav はビット一致)。幾何音響の直接音・鏡像は可視性で鋭く
@@ -52,7 +52,9 @@
  *   - 2 次の回折 (音源 -> 稜線 -> 稜線 -> 受音点) は acoustic.ga.diffraction_order
  *     = 2 のとき (既定 1)、**同じ障害物の 1 つの面でつながる 2 本の稜線**に
  *     ついて扱う (dif_integrate2 — 衝立・箱を越える / 回り込む経路)。障害物が
- *     接している壁・別の障害物の面では、2 本の稜線の間での鏡面反射も含む。3 次以上は扱わない。
+ *     接している壁・別の障害物の面では、2 本の稜線の間での鏡面反射も含む。
+ *   - 3 次・4 次 (diffraction_order = 3 / 4) は平行な稜線の鎖だけ (chain_run)。5 次
+ *     以上と、平行でない稜線の 3 次以上は扱わない。
  *   - 別々の障害物の稜線の間 (と、反射をはさんだ同じ障害物の稜線の間) の 2 次
  *     回折は、さらに acoustic.ga.diffraction_between_obstacles = true のとき
  *     (既定 false — 稜線の対が多く計算が重い)。自由空間を渡り、ねじれの位置の
@@ -276,8 +278,12 @@ int ga_diffr_prepare(ga_t *g)
 	       "edge(s) (image source / image receiver)", g->diffraction_order);
 	if (g->diffraction_order >= 2) {
 		ga_log(g, "diffraction: second order covers edge pairs joined by a face of "
-		       "the same obstacle (over / around a screen or box); third or "
-		       "higher order is not included");
+		       "the same obstacle (over / around a screen or box); %s",
+		       (g->diffraction_order >= 4) ? "orders 3 and 4 cover chains of parallel edges "
+		           "(fifth or higher order is not included)" :
+		       (g->diffraction_order == 3) ? "order 3 covers chains of parallel edges "
+		           "(fourth or higher order is not included)" :
+		       "third or higher order is not included");
 		if (g->diffraction_gap)
 			ga_log(g, "diffraction: second order also across free space between "
 			       "different obstacles (and edge - reflecting face - edge)");
@@ -1264,6 +1270,10 @@ static int dif_integrate_gap(const ga_t *g, double *dif, const ga_edge_t *e1,
 	return any;
 }
 
+static void amp_flush(ga_t *g, int si, double *band, const dif_end_t *Sv,
+                      const dif_end_t *Rv, const double Z1[3], const double Z2[3],
+                      double L, const double *fM, const double *x, int nlo, int nhi);
+
 /* 1 本の経路族の波形 x[0..nhi-nlo] (先頭が標本 nlo) を band[] へ足す。バンド別の係数は最短経路の
  * 通過点 (Z1 = 音源側、Z2 = 受音点側の稜線の点) と展開した経路長 L で評価する :
  * 音源ゲイン・空気吸収・鏡面反射・音源の指向性 (実の音源から最初の点 —
@@ -1272,15 +1282,7 @@ static void dif_flush(ga_t *g, int si, double *band, const dif_end_t *Sv,
                       const dif_end_t *Rv, const double Z1[3], const double Z2[3],
                       int mid, const double *x, int nlo, int nhi)
 {
-	const double *sdir = NULL, *saim = NULL;
-	double amp[GA_NBAND], fS[GA_NBAND], fR[GA_NBAND], fM[GA_NBAND];
-	double dS[3], dR[3], d12[3], L, ce = 1.0;
-	int b, nn;
-	if (g->srcdir) {
-		const double *a = g->srcdir + (size_t)si * GA_NBAND;
-		for (b = 0; b < GA_NBAND; b++)
-			if (a[b] < 1.0) { sdir = a; saim = g->srcaim + 3 * si; break; }
-	}
+	double fM[GA_NBAND], dS[3], dR[3], d12[3], L;
 	dS[0] = Z1[0] - Sv->p[0]; dS[1] = Z1[1] - Sv->p[1]; dS[2] = Z1[2] - Sv->p[2];
 	dR[0] = Rv->p[0] - Z2[0]; dR[1] = Rv->p[1] - Z2[1]; dR[2] = Rv->p[2] - Z2[2];
 	L = sqrt(dot3(dS, dS)) + sqrt(dot3(dR, dR));
@@ -1293,6 +1295,23 @@ static void dif_flush(ga_t *g, int si, double *band, const dif_end_t *Sv,
 		L += sqrt(dot3(d12, d12));
 		end_factor(g, &m, Z2, fM);
 	}
+	amp_flush(g, si, band, Sv, Rv, Z1, Z2, L, fM, x, nlo, nhi);
+}
+
+/* 展開した経路長 L と稜線の間の反射の係数 fM が決まったあとの共通部分 */
+static void amp_flush(ga_t *g, int si, double *band, const dif_end_t *Sv,
+                      const dif_end_t *Rv, const double Z1[3], const double Z2[3],
+                      double L, const double *fM, const double *x, int nlo, int nhi)
+{
+	const double *sdir = NULL, *saim = NULL;
+	double amp[GA_NBAND], fS[GA_NBAND], fR[GA_NBAND], dS[3], ce = 1.0;
+	int b, nn;
+	if (g->srcdir) {
+		const double *a = g->srcdir + (size_t)si * GA_NBAND;
+		for (b = 0; b < GA_NBAND; b++)
+			if (a[b] < 1.0) { sdir = a; saim = g->srcaim + 3 * si; break; }
+	}
+	dS[0] = Z1[0] - Sv->p[0]; dS[1] = Z1[1] - Sv->p[1]; dS[2] = Z1[2] - Sv->p[2];
 	if (sdir) {
 		double d0[3], l0;
 		memcpy(d0, dS, sizeof(d0));
@@ -1402,8 +1421,703 @@ typedef struct {
 	int       nlo, nhi;         /* 結果の標本の範囲 (nhi < nlo = 何も届かない) */
 	double    z1, z2;           /* 最短経路の通過点 */
 	double   *x;                /* 波形 [nlo..nhi] */
-	int       oom;
+	int       oom;              /* 1 = メモリ不足、2 = 刻みの数の上限を超えた */
+	int       nch;              /* 3, 4 = 稜線の鎖 (chain_run)、0 = 1 次・2 次 */
+	int       hop[3];           /* 鎖の区間 (ga_hop_t の番号) */
+	double    zc[4];            /* 鎖の最短経路の通過点 (稜線の始点からの距離) */
 } dif_task_t;
+
+/* ── 3 次・4 次の回折 (平行な稜線の鎖、周波数領域) ──────────────────────
+ *
+ * 経路 Sv -> 稜線 1 -> ... -> 稜線 n -> Rv (n = 3, 4) は稜線に沿った n 重積分
+ *   H(k) = 1/(4 pi) int..int prod_j [-nu_j/(4 pi) beta_j(z_{j-1}, z_j, z_{j+1})]
+ *          prod_i [w_i exp(-i k m_i) / m_i] dz_1 .. dz_n
+ * (w = 1/2 : 剛な面に沿う区間とかすめる区間 — 2 次と同じ)。beta_j は隣り合う 3 点
+ * だけで決まるので、「直前の点と今の点」の組を状態にして順に送れば 1 区間あたり
+ * N^3 で済む (時間領域で直接積分すると N^n)。周波数ごとに解き、最短経路の遅れを
+ * 除いたなめらかなスペクトルを対数間隔の周波数で求めて補間し、逆 FFT する。
+ *
+ *   - 稜線は互いに平行 : 隣との位置関係 (距離 r と角) は z に依らず、楔の角の
+ *     定数は稜線の組ごとに 1 つ。z は全部の稜線に共通の軸方向の座標。
+ *   - 刻みは最短経路の点から離れるほど粗い。1 マスの中の位相の変化は sinc で
+ *     平均する。
+ *   - 影の境界に近い (phi -> 0) ときの beta の鋭い山は、eta についての原始関数
+ *       int sin(phi) / (cosh(nu eta) - cos(phi)) d eta
+ *         = (2 / nu) atan(tanh(nu eta / 2) / tan(phi / 2))
+ *     でマスの中を平均する (山の幅が刻みより狭くても面積が合う)。
+ *   - 間隔が他の区間よりずっと短い稜線の組 (薄い衝立の上面など) では、被積分関数が
+ *     z_j = z_{j+1} に沿った細い尾根になる。位置の刻みで解像する代わりに、差
+ *     d = z_{j+1} - z_j を積分変数にし (刻みは r を単位に細かい)、着いた位置を
+ *     隣の 2 点へ 1 次補間で配る。
+ *   - 最短経路より GA_CH_CYC1 周期以上遅れて届く部分は、GA_CH_CYC0 周期から
+ *     なめらかに絞って省く (稜線の端の波のうち、遅れて届く小さい部分)。 */
+
+#define GA_CH_NMAX   4          /* 次数の上限 */
+#define GA_CH_FLO    2.0        /* 計算する最低・最高の周波数 [Hz] */
+#define GA_CH_FHI    12000.0
+#define GA_CH_PEROCT 10         /* 1 オクターブあたりの周波数の数 */
+#define GA_CH_THIN   0.35       /* 区間がいちばん長い区間のこの割合より短ければ差で積分 */
+#define GA_CH_DGROW  0.12       /* 差の刻み / sqrt(r^2 + d^2) */
+#define GA_CH_DFINE 0.03       /* 同、影の境界に近い稜線が隣にあるときの d = 0 での刻み */
+#define GA_CH_DMAX   300.0      /* 差の範囲 [r の倍数] */
+#define GA_CH_CYC0   2.0        /* 絞り始め・終わりの遅れ [周期] */
+#define GA_CH_CYC1   4.0
+#define GA_CH_BATCH  64         /* 一度に積分して保持する鎖の数 (波形が長い) */
+#define GA_CH_PATHS  20000      /* 音源・受音点 1 組あたりの経路の数の上限 */
+#define GA_CH_NGRID  1000        /* 1 本の稜線・差の刻みの数の上限 */
+
+/* 平行な 2 本の稜線をつなぐ区間 */
+typedef struct {
+	int    i, j;                /* 稜線の番号 */
+	int    mid;                 /* 途中で反射する面 (-1 = なし) */
+	int    gap;                 /* 1 = 自由空間、0 = 同じ障害物の面に沿う */
+	double r;                   /* 稜線の間の距離 (展開後) */
+	double thi, thj;            /* i から見た j の角、j から見た i の角 */
+	double w;                   /* 1/2 の重み (面に沿う・かすめる) */
+	double nf[3];               /* 面に沿う区間の面の外向き法線 */
+} ga_hop_t;
+
+/* e1 -> (mid ->) e2 が鎖の区間になるか。なれば h を埋めて 1 */
+static int hop_set(const ga_t *g, int i, int j, int mid, ga_hop_t *h)
+{
+	const ga_edge_t *e1 = &g->edge[i], *e2 = &g->edge[j];
+	ga_edge_t em = *e2;
+	dif_line_t o1, o2;
+	double c[3], ta, tb;
+	int k;
+
+	cross3(e1->e, e2->e, c);
+	if (dot3(c, c) > 1e-18) return 0;              /* 平行でない */
+	if (mid >= 0) {
+		const ga_surf_t *s = &g->surf[mid];
+		double na = (s->axis >= 0) ? e1->e[s->axis] : dot3(e1->e, s->n);
+		if (fabs(na) > 1e-9) return 0;         /* 稜線に平行な面だけ */
+		edge_mirror(g, e2, mid, &em);
+	}
+	h->i = i; h->j = j; h->mid = mid;
+	if ((i != j || mid >= 0) && e1->geom == e2->geom && (mid < 0 || mid_live(g, e1->geom, mid)) &&
+	    edge_on_face(e1, &em, &o2, &ta) && edge_on_face(&em, e1, &o1, &tb)) {
+		h->gap = 0;
+		h->r = o2.r0;
+		h->thi = ta; h->thj = tb;
+		h->w = 0.5;
+		for (k = 0; k < 3; k++)
+			h->nf[k] = (ta == 0.0) ? e1->nA[k]
+			         : sin(e1->thw) * e1->tA[k] - cos(e1->thw) * e1->nA[k];
+		return h->r > 1e-9;
+	}
+	if (!g->diffraction_gap || !gap_live(g, e1, e2, mid)) return 0;
+	{
+		dif_skew_t q;
+		double r, z;
+		int g1, g2;
+		skew_set(e1, &em, &q);
+		if (!skew_at(&q, e1->thw, 0.0, &h->r, &z, &h->thi, &g1)) return 0;
+		skew_set(&em, e1, &q);
+		if (!skew_at(&q, e2->thw, 0.0, &r, &z, &h->thj, &g2)) return 0;
+		h->gap = 1;
+		h->w = (g1 ? 0.5 : 1.0) * (g2 ? 0.5 : 1.0);
+		h->nf[0] = h->nf[1] = h->nf[2] = 0.0;
+	}
+	return 1;
+}
+
+/* 作業領域 (1 本の鎖・1 組の刻みぶん) をまとめて確保する簡単な積み上げ */
+typedef struct { double *p; size_t n, cap; } ch_pool_t;
+
+static double *pool_get(ch_pool_t *a, size_t n)
+{
+	double *q;
+	if (a->n + n > a->cap) return NULL;
+	q = a->p + a->n;
+	a->n += n;
+	return q;
+}
+
+/* 1 本の稜線 (節) の刻みと、前後の区間の量 */
+typedef struct {
+	const ga_edge_t *e;
+	double zo, sg;              /* 共通の座標 z = zo + sg x (稜線の始点からの距離) */
+	double lo, hi;              /* 使う範囲 (共通の座標) */
+	double a;                   /* 最短経路の通過点 */
+	double thin_, thout;        /* 前・後の角 */
+	int    n;                   /* 位置の刻み */
+	double z[GA_CH_NGRID], h[GA_CH_NGRID], ex[GA_CH_NGRID];
+	double open[GA_CH_NGRID];   /* 0/1 : 点が埋まっていない・端から見える */
+	int    m, x;                /* 前・後の添字の数 */
+	double *Ai, *mi, *Di;       /* [n][m] exp(nu asinh(u) / 2), 距離, d 距離/dz */
+	double *Ao, *mo, *Do;       /* [n][x] */
+	double *Ei, *Eo;            /* [n][m][2], [n][x][2] : 積分変数のマスの両端での asinh(u) */
+	double *T;                  /* beta の表 [n][m][x] (n に依らないときは [m][x]) */
+	int    tn;                  /* T の先頭の次元 (n か 1) */
+	double *D;                  /* 状態 [n][m] 複素 */
+} ch_node_t;
+
+typedef struct {
+	double r, w;
+	int    thin;                /* 1 = 差で積分 */
+	double kap;                 /* thin : 着いた先から先の経路長の傾き (最短経路の点) */
+	int    n;                   /* 差の刻み */
+	double d[GA_CH_NGRID], h[GA_CH_NGRID];
+	double *vis;                /* [前の n][後の n か差の n] 0/1 */
+} ch_link_t;
+
+/* beta(eta) の、eta が e0 から e1 まで動くマスの平均 (ex = exp(nu eta / 2) は
+ * マスの中央での値、sp, cp = sin, cos(phi / 2))。山が
+ * マスより狭いときは原始関数の差で求める。マスは積分変数で隙間も重なりも無く
+ * 並ぶので、山がどのマスに落ちても面積が合う */
+static double chain_beta(double nu, const double *sp, const double *cp, double ex,
+                         double e0, double e1)
+{
+	const double de = e1 - e0, sh = 0.5 * (ex - 1.0 / ex);   /* sinh(nu eta / 2) */
+	double b = 0.0;
+	int k;
+	for (k = 0; k < 4; k++) {
+		if (fabs(sp[k]) < 1e-9) continue;      /* 境界の上 : 両側の平均 0 */
+		if (nu * de > fabs(sp[k])) {
+			const double t = cp[k] / sp[k];
+			b += 2.0 / (nu * de) * (atan(tanh(0.5 * nu * e1) * t)
+			                        - atan(tanh(0.5 * nu * e0) * t));
+		}
+		else b += sp[k] * cp[k] / (sh * sh + sp[k] * sp[k]);
+	}
+	return b;
+}
+
+/* 節の楔が影・反射の境界にどれだけ近いか : min |sin(phi / 2)| */
+static double chain_edge(const ch_node_t *q)
+{
+	double v = 1.0;
+	int s1, s2;
+	for (s1 = -1; s1 <= 1; s1 += 2)
+		for (s2 = -1; s2 <= 1; s2 += 2) {
+			double a = fabs(sin(0.5 * q->e->nu * (GA_PI + s1 * q->thin_ + s2 * q->thout)));
+			if (a < v) v = a;
+		}
+	return v;
+}
+
+static double ch_asinh(double u)
+{
+	return (u < 0.0) ? -log(sqrt(u * u + 1.0) - u) : log(sqrt(u * u + 1.0) + u);
+}
+
+static double ch_sinc(double x)
+{
+	return (fabs(x) < 1e-4) ? 1.0 - x * x / 6.0 : sin(x) / x;
+}
+
+/* 位置の刻み : a から両側へ、刻み = gr sqrt(w^2 + 距離^2)。最短経路より lam x CYC1 以上
+ * 長い所 (展開した直線での下限) で止める */
+static int chain_grid(ch_node_t *q, double w, double gr, double Sa, double Sb,
+                      double zS, double zR, double m0, double lam)
+{
+	int side, n = 0, i, j;
+	for (side = -1; side <= 1; side += 2) {
+		const double L = (side < 0) ? q->a - q->lo : q->hi - q->a;
+		double u = 0.0;
+		int n0 = n;
+		while (L - u > 1e-12) {
+			double h = gr * sqrt(w * w + u * u), z;
+			if (u + 1.5 * h > L) h = L - u;    /* 端の小さい切れ端を作らない */
+			z = q->a + side * (u + 0.5 * h);
+			if (sqrt(Sa * Sa + (z - zS) * (z - zS)) + sqrt(Sb * Sb + (z - zR) * (z - zR))
+			    - m0 > GA_CH_CYC1 * lam)
+				break;
+			if (n >= GA_CH_NGRID) return 1;
+			q->z[n] = z; q->h[n] = h;
+			n++;
+			u += h;
+		}
+		if (side < 0)                          /* 昇順に並べる */
+			for (i = n0, j = n - 1; i < j; i++, j--) {
+				double t = q->z[i]; q->z[i] = q->z[j]; q->z[j] = t;
+				t = q->h[i]; q->h[i] = q->h[j]; q->h[j] = t;
+			}
+	}
+	q->n = n;
+	return 0;
+}
+
+/* 最短経路の長さ (通過点が節 k の刻みの各点のとき) - m0 を ex へ */
+static void chain_excess(ch_node_t *nd, const ch_link_t *lk, int n, double rS, double zS,
+                         double rR, double zR, double m0, double *work)
+{
+	double *fw = work, *bw = work + GA_CH_NGRID, *t = bw + GA_CH_NGRID;
+	int k, p, q, dir;
+	for (dir = 0; dir < 2; dir++) {
+		double *c = dir ? bw : fw;
+		for (k = dir ? n - 1 : 0; k >= 0 && k < n; k += dir ? -1 : 1) {
+			ch_node_t *b = &nd[k];
+			if (k == (dir ? n - 1 : 0)) {
+				const double r = dir ? rR : rS, z0 = dir ? zR : zS;
+				for (p = 0; p < b->n; p++)
+					c[p] = sqrt(r * r + (b->z[p] - z0) * (b->z[p] - z0));
+			}
+			else {
+				const ch_node_t *a = &nd[dir ? k + 1 : k - 1];
+				const double r = lk[dir ? k + 1 : k].r;
+				memcpy(t, c, (size_t)a->n * sizeof(double));
+				for (p = 0; p < b->n; p++) {
+					double best = 1e30;
+					for (q = 0; q < a->n; q++) {
+						/* 相手の 1 マスの中では最も近い点まで寄れる */
+						double d = fabs(b->z[p] - a->z[q]) - 0.5 * a->h[q], v;
+						if (d < 0.0) d = 0.0;
+						v = t[q] + sqrt(r * r + d * d);
+						if (v < best) best = v;
+					}
+					c[p] = best;
+				}
+			}
+			for (p = 0; p < b->n; p++) b->ex[p] = (dir ? b->ex[p] : -m0) + c[p];
+		}
+	}
+}
+
+/* 1 本の鎖。スペクトルを作り、逆 FFT して波形を k->x に入れる。
+ * 戻り値 0 = 何も届かない、1 = 届いた、-1 = メモリ不足、-2 = 刻みの数の上限 */
+static int chain_run(const ga_t *g, const ga_hop_t *hop, dif_task_t *tk, double sdelay)
+{
+	/* 周波数の組ごとの刻みの細かさ (高域ほど細かく、範囲は狭い) */
+	static const double gf[4] = { 250.0, 1000.0, 4000.0, 1e30 };
+	static const double gg[4] = { 0.10, 0.08, 0.065, 0.05 };
+	const int n = tk->nch;
+	const int NF = (int)ceil(GA_CH_PEROCT * log(GA_CH_FHI / GA_CH_FLO) / log(2.0)) + 1;
+	const double lstep = log(GA_CH_FHI / GA_CH_FLO) / (NF - 1);
+	ch_node_t *nd;
+	ch_link_t *lk;              /* lk[k] : 節 k-1 と節 k の間 (1..n-1) */
+	ch_pool_t po;
+	double *Hr, *Hi, work[3 * GA_CH_NGRID];
+	double zS, rS, thS, zR, rR, thR, s, m0, rmax, Sa[GA_CH_NMAX], ax[3], O[3];
+	int k, p, m, x, i, fi, grp, rc = 0, any = 0;
+
+	nd = (ch_node_t *)calloc(GA_CH_NMAX, sizeof(ch_node_t));
+	lk = (ch_link_t *)calloc(GA_CH_NMAX, sizeof(ch_link_t));
+	Hr = (double *)calloc(2 * (size_t)NF, sizeof(double));
+	memset(&po, 0, sizeof(po));
+	if (!nd || !lk || !Hr) { rc = -1; goto done; }
+	Hi = Hr + NF;
+
+	/* 幾何 : 共通の軸 = 最初の稜線の向き */
+	nd[0].e = tk->e1;
+	for (k = 1; k < n; k++) nd[k].e = &g->edge[hop[tk->hop[k - 1]].j];
+	memcpy(ax, nd[0].e->e, sizeof(ax));
+	memcpy(O, nd[0].e->p0, sizeof(O));
+	for (k = 0; k < n; k++) {
+		const ga_edge_t *e = nd[k].e;
+		double l0, l1, d[3];
+		for (i = 0; i < 3; i++) d[i] = e->p0[i] - O[i];
+		nd[k].zo = dot3(d, ax);
+		nd[k].sg = (dot3(e->e, ax) < 0.0) ? -1.0 : 1.0;
+		l0 = 0.0; l1 = e->len;
+		if (k == 0) { l0 = fmax(l0, tk->Sv.zlo); l1 = fmin(l1, tk->Sv.zhi); }
+		if (k == n - 1) { l0 = fmax(l0, tk->Rv.zlo); l1 = fmin(l1, tk->Rv.zhi); }
+		if (l1 - l0 < 1e-9) goto done;
+		nd[k].lo = nd[k].zo + nd[k].sg * ((nd[k].sg > 0.0) ? l0 : l1);
+		nd[k].hi = nd[k].zo + nd[k].sg * ((nd[k].sg > 0.0) ? l1 : l0);
+	}
+	edge_local(nd[0].e, tk->Sv.p, &zS, &rS, &thS);
+	edge_local(nd[n - 1].e, tk->Rv.p, &zR, &rR, &thR);
+	if (rS < 1e-9 || rR < 1e-9) goto done;
+	if (thS > nd[0].e->thw + 1e-12 || thR > nd[n - 1].e->thw + 1e-12) goto done;
+	if (thS > nd[0].e->thw) thS = nd[0].e->thw;
+	if (thR > nd[n - 1].e->thw) thR = nd[n - 1].e->thw;
+	zS = nd[0].zo + nd[0].sg * zS;
+	zR = nd[n - 1].zo + nd[n - 1].sg * zR;
+	nd[0].thin_ = thS;
+	nd[n - 1].thout = thR;
+	rmax = (rS > rR) ? rS : rR;
+	for (k = 1; k < n; k++) {
+		const ga_hop_t *h = &hop[tk->hop[k - 1]];
+		lk[k].r = h->r; lk[k].w = h->w;
+		nd[k - 1].thout = h->thi; nd[k].thin_ = h->thj;
+		if (h->r > rmax) rmax = h->r;
+	}
+	for (k = 1; k < n; k++) lk[k].thin = (lk[k].r < GA_CH_THIN * rmax);
+	Sa[0] = rS;
+	for (k = 1; k < n; k++) Sa[k] = Sa[k - 1] + lk[k].r;
+	s = Sa[n - 1] + rR;
+
+	/* 最短経路 (凸関数 — 交互に最小化) */
+	for (k = 0; k < n; k++) {
+		double z = zS + (zR - zS) * Sa[k] / s;
+		nd[k].a = fmin(fmax(z, nd[k].lo), nd[k].hi);
+	}
+	for (i = 0; i < 2000; i++) {
+		double ch = 0.0;
+		for (k = 0; k < n; k++) {
+			double r1 = k ? lk[k].r : rS, r2 = (k < n - 1) ? lk[k + 1].r : rR;
+			double z1 = k ? nd[k - 1].a : zS, z2 = (k < n - 1) ? nd[k + 1].a : zR;
+			double z = (z1 * r2 + z2 * r1) / (r1 + r2);
+			z = fmin(fmax(z, nd[k].lo), nd[k].hi);
+			ch += fabs(z - nd[k].a);
+			nd[k].a = z;
+		}
+		if (ch < 1e-13) break;
+	}
+	m0 = sqrt(rS * rS + (nd[0].a - zS) * (nd[0].a - zS))
+	   + sqrt(rR * rR + (nd[n - 1].a - zR) * (nd[n - 1].a - zR));
+	for (k = 1; k < n; k++) {
+		double d = nd[k].a - nd[k - 1].a, z2 = (k < n - 1) ? nd[k + 1].a : zR;
+		double r2 = (k < n - 1) ? lk[k + 1].r : rR;
+		m0 += sqrt(lk[k].r * lk[k].r + d * d);
+		d = nd[k].a - z2;
+		lk[k].kap = d / sqrt(r2 * r2 + d * d);
+	}
+	if (sdelay + m0 / GA_C0 >= g->duration) goto done;
+	for (k = 0; k < n; k++) tk->zc[k] = nd[k].sg * (nd[k].a - nd[k].zo);
+
+	/* 刻みは周波数の組ごと */
+	for (fi = 0, grp = 0; grp < 4; grp++) {
+		const double f0 = GA_CH_FLO * exp(lstep * fi), lam = GA_C0 / f0;
+		const double lamhi = GA_C0 / fmin(gf[grp], GA_CH_FHI);
+		size_t need = 0;
+		int fend = fi;
+		while (fend < NF && GA_CH_FLO * exp(lstep * fend) < gf[grp]) fend++;
+		if (fend == fi) continue;
+		for (k = 0; k < n; k++) {
+			double w1 = rR, w2 = rS;
+			for (i = k + 1; i < n; i++) if (!lk[i].thin) { w1 = lk[i].r; break; }
+			for (i = k; i >= 1; i--) if (!lk[i].thin) { w2 = lk[i].r; break; }
+			/* 中央の刻みは、隣までの距離とフレネル半径の両方を解像する */
+			w1 = fmin(0.5 * fmin(w1, w2), 2.0 * sqrt(lamhi * Sa[k] * (s - Sa[k]) / s));
+			if (chain_grid(&nd[k], w1, gg[grp], Sa[k], s - Sa[k],
+			               zS, zR, m0, lam)) { rc = -2; goto done; }
+			if (nd[k].n == 0) goto done;
+		}
+		chain_excess(nd, lk, n, rS, zS, rR, zR, m0, work);
+		for (k = 1; k < n; k++) {              /* 差の刻み (対称) */
+			ch_link_t *l = &lk[k];
+			double u = 0.0, um = GA_CH_DMAX * l->r;
+			double g0 = GA_CH_DGROW;
+			if (!l->thin) continue;
+			/* 影の境界に近いと beta の山が d を r / (隣の区間) 倍に縮めて並ぶので、
+			 * 位置の刻みと釣り合うように d も細かくする */
+			if (fmin(chain_edge(&nd[k - 1]), chain_edge(&nd[k])) < 0.1) {
+				const double rn = fmax((k > 1) ? lk[k - 1].r : rS, (k < n - 1) ? lk[k + 1].r : rR);
+				g0 = fmin(GA_CH_DFINE, 0.15 * sqrt(lamhi * Sa[k] * (s - Sa[k]) / s) / rn);
+			}
+			g0 = fmin(g0, 0.2 * sqrt(lamhi / l->r));   /* フレネル半径も解像する */
+			/* 差が d の経路は、最短より sqrt(r^2+d^2) - r - |kap| d だけ長い */
+			for (l->n = 0; u < um; ) {
+				double h = g0 * l->r + GA_CH_DGROW * (sqrt(l->r * l->r + u * u) - l->r);
+				double v = u + 0.5 * h;
+				if (sqrt(l->r * l->r + v * v) - l->r - fabs(l->kap) * v > GA_CH_CYC1 * lam)
+					break;
+				if (2 * (l->n + 1) > GA_CH_NGRID) { rc = -2; goto done; }
+				l->d[l->n] = v; l->h[l->n] = h;
+				l->n++;
+				u += h;
+			}
+			for (i = 0; i < l->n; i++) {
+				l->d[l->n + i] = -l->d[i];
+				l->h[l->n + i] = l->h[i];
+			}
+			l->n *= 2;
+		}
+		for (k = 0; k < n; k++) {
+			ch_node_t *q = &nd[k];
+			q->m = (k == 0) ? 1 : lk[k].thin ? lk[k].n : nd[k - 1].n;
+			q->x = (k == n - 1) ? 1 : lk[k + 1].thin ? lk[k + 1].n : nd[k + 1].n;
+			q->tn = (k > 0 && k < n - 1 && lk[k].thin && lk[k + 1].thin) ? 1 : q->n;
+			need += (size_t)q->n * (3 * (size_t)q->m + 3 * (size_t)q->x + 4 * (size_t)q->m
+			        + 4 * (size_t)q->x) + (size_t)q->tn * q->m * q->x
+			      + (size_t)q->n * q->x + 8 * (size_t)(q->x + q->m);
+		}
+		if (need > po.cap) {
+			free(po.p);
+			po.p = (double *)malloc(need * sizeof(double));
+			po.cap = po.p ? need : 0;
+			if (!po.p) { rc = -1; goto done; }
+		}
+		po.n = 0;
+
+		/* 可視性と区間の量 */
+		for (k = 0; k < n; k++) {
+			ch_node_t *q = &nd[k];
+			int live = 0;
+			for (p = 0; p < q->n; p++) {
+				double Z[3], y = q->sg * (q->z[p] - q->zo);
+				edge_point(q->e, y, Z);
+				q->open[p] = edge_open(g, q->e, Z) &&
+				             (k > 0 || end_visible(g, q->e, Z, &tk->Sv)) &&
+				             (k < n - 1 || end_visible(g, q->e, Z, &tk->Rv));
+				if (q->open[p] != 0.0) live = 1;
+			}
+			if (!live) goto next;
+		}
+		for (k = 1; k < n; k++) {
+			const ga_hop_t *h = &hop[tk->hop[k - 1]];
+			const ch_node_t *a = &nd[k - 1], *b = &nd[k];
+			ch_link_t *l = &lk[k];
+			ga_edge_t em = *b->e;
+			int live = 0;
+			if (h->mid >= 0) edge_mirror(g, b->e, h->mid, &em);
+			l->vis = pool_get(&po, (size_t)a->n * a->x);
+			for (p = 0; p < a->n; p++) {
+				double Z1[3], Z2[3], Z2m[3];
+				edge_point(a->e, a->sg * (a->z[p] - a->zo), Z1);
+				for (x = 0; x < a->x; x++) {
+					double z2 = l->thin ? a->z[p] + l->d[x] : b->z[x], y;
+					int v = 0;
+					if (a->open[p] != 0.0 && z2 >= b->lo && z2 <= b->hi) {
+						y = b->sg * (z2 - b->zo);
+						edge_point(&em, y, Z2m);
+						edge_point(b->e, y, Z2);
+						if (h->gap)
+							v = gap_visible(g, a->e, b->e, h->mid, Z1, Z2, Z2m);
+						else v = mid_visible(g, a->e, h->mid, h->nf, Z1, Z2);
+					}
+					l->vis[(size_t)p * a->x + x] = v;
+					if (v) live = 1;
+				}
+			}
+			if (!live) goto next;
+		}
+		for (k = 0; k < n; k++) {
+			ch_node_t *q = &nd[k];
+			const double nu = q->e->nu;
+			double sp[4], cp[4];
+			int s1, s2;
+			for (s1 = -1, i = 0; s1 <= 1; s1 += 2)
+				for (s2 = -1; s2 <= 1; s2 += 2, i++) {
+					const double a = 0.5 * nu * (GA_PI + s1 * q->thin_ + s2 * q->thout);
+					sp[i] = sin(a);
+					cp[i] = cos(a);
+				}
+			q->Ai = pool_get(&po, (size_t)q->n * q->m);
+			q->mi = pool_get(&po, (size_t)q->n * q->m);
+			q->Di = pool_get(&po, (size_t)q->n * q->m);
+			q->Ao = pool_get(&po, (size_t)q->n * q->x);
+			q->mo = pool_get(&po, (size_t)q->n * q->x);
+			q->Do = pool_get(&po, (size_t)q->n * q->x);
+			q->Ei = pool_get(&po, 2 * (size_t)q->n * q->m);
+			q->Eo = pool_get(&po, 2 * (size_t)q->n * q->x);
+			q->D = pool_get(&po, 2 * (size_t)q->n * q->m);
+			q->T = pool_get(&po, (size_t)q->tn * q->m * q->x);
+			for (p = 0; p < q->n; p++) {
+				for (m = 0; m < q->m; m++) {
+					const double r = (k == 0) ? rS : lk[k].r;
+					const double d = (k == 0) ? q->z[p] - zS
+					               : lk[k].thin ? lk[k].d[m] : q->z[p] - nd[k - 1].z[m];
+					const size_t c = (size_t)p * q->m + m;
+					q->mi[c] = sqrt(r * r + d * d);
+					q->Di[c] = d / q->mi[c];
+					q->Ai[c] = exp(0.5 * nu * ch_asinh(d / r));
+					{       /* 積分変数は、差で積分する区間なら差、他は位置 */
+						const double h = 0.5 * ((k > 0 && lk[k].thin) ? lk[k].h[m] : q->h[p]);
+						q->Ei[2 * c] = ch_asinh((d - h) / r);
+						q->Ei[2 * c + 1] = ch_asinh((d + h) / r);
+					}
+				}
+				for (x = 0; x < q->x; x++) {
+					const double r = (k == n - 1) ? rR : lk[k + 1].r;
+					const double d = (k == n - 1) ? q->z[p] - zR
+					               : lk[k + 1].thin ? -lk[k + 1].d[x]
+					                                : q->z[p] - nd[k + 1].z[x];
+					const size_t c = (size_t)p * q->x + x;
+					q->mo[c] = sqrt(r * r + d * d);
+					q->Do[c] = d / q->mo[c];
+					q->Ao[c] = exp(0.5 * nu * ch_asinh(d / r));
+					{       /* 位置で積分し、後ろの区間も位置で決まるときだけ動く */
+						const int mv = !(k > 0 && lk[k].thin) && !(k < n - 1 && lk[k + 1].thin);
+						const double h = mv ? 0.5 * q->h[p] : 0.0;
+						q->Eo[2 * c] = ch_asinh((d - h) / r);
+						q->Eo[2 * c + 1] = ch_asinh((d + h) / r);
+					}
+				}
+			}
+			for (p = 0; p < q->tn; p++)
+				for (m = 0; m < q->m; m++) {
+					const size_t ci = (size_t)p * q->m + m;
+					for (x = 0; x < q->x; x++) {
+						const size_t co = (size_t)p * q->x + x;
+						q->T[((size_t)p * q->m + m) * q->x + x] =
+							-nu / (4.0 * GA_PI) *
+							chain_beta(nu, sp, cp, q->Ai[ci] * q->Ao[co],
+							           q->Ei[2 * ci] + q->Eo[2 * co],
+							           q->Ei[2 * ci + 1] + q->Eo[2 * co + 1]);
+					}
+				}
+		}
+
+		/* 周波数ごとに鎖を送る */
+		for (; fi < fend; fi++) {
+			const double f = GA_CH_FLO * exp(lstep * fi), kw = 2.0 * GA_PI * f / GA_C0;
+			const size_t mark = po.n;
+			double sr = 0.0, si = 0.0;
+			for (k = 0; k < n; k++) memset(nd[k].D, 0, 2 * (size_t)nd[k].n * nd[k].m * sizeof(double));
+			for (p = 0; p < nd[0].n; p++) {
+				const double a = kw * (nd[0].mi[p] - m0);
+				if (nd[0].open[p] == 0.0) continue;
+				nd[0].D[2 * p] = cos(a) / nd[0].mi[p];
+				nd[0].D[2 * p + 1] = -sin(a) / nd[0].mi[p];
+			}
+			for (k = 0; k < n; k++) {
+				ch_node_t *q = &nd[k];
+				const int tin = (k > 0 && lk[k].thin), tout = (k < n - 1 && lk[k + 1].thin);
+				double *Xr, *Xi, *bs, *bc;
+				po.n = mark;
+				Xr = pool_get(&po, q->x); Xi = pool_get(&po, q->x);
+				bs = pool_get(&po, q->x); bc = pool_get(&po, q->x);
+				for (p = 0; p < q->n; p++) {
+					const double cyc = q->ex[p] * f / GA_C0;
+					const double hh = 0.5 * kw * q->h[p];
+					double tap = 1.0;
+					if (q->open[p] == 0.0 || cyc >= GA_CH_CYC1) continue;
+					if (cyc > GA_CH_CYC0)
+						tap = 0.5 + 0.5 * cos(GA_PI * (cyc - GA_CH_CYC0) / (GA_CH_CYC1 - GA_CH_CYC0));
+					if (!tin) tap *= q->h[p];
+					for (x = 0; x < q->x; x++) Xr[x] = Xi[x] = 0.0;
+					if (!tin && !tout)
+						for (x = 0; x < q->x; x++) {
+							bs[x] = sin(hh * q->Do[(size_t)p * q->x + x]);
+							bc[x] = cos(hh * q->Do[(size_t)p * q->x + x]);
+						}
+					for (m = 0; m < q->m; m++) {
+						const size_t c = (size_t)p * q->m + m;
+						const double *T = q->T + ((q->tn == 1) ? (size_t)m : c) * q->x;
+						double dr = q->D[2 * c] * tap, di = q->D[2 * c + 1] * tap;
+						if (dr == 0.0 && di == 0.0) continue;
+						if (!tin && !tout) {
+							const double am = hh * q->Di[c], as = sin(am), ac = cos(am);
+							const double *Do = q->Do + (size_t)p * q->x;
+							for (x = 0; x < q->x; x++) {
+								const double a = am + hh * Do[x];
+								const double sn = as * bc[x] + ac * bs[x];
+								const double v = T[x] * ((fabs(a) < 1e-4) ? 1.0 : sn / a);
+								Xr[x] += dr * v; Xi[x] += di * v;
+							}
+						}
+						else {
+							if (!tin) {
+								const double v = ch_sinc(hh * (q->Di[c] + lk[k + 1].kap));
+								dr *= v; di *= v;
+							}
+							for (x = 0; x < q->x; x++) { Xr[x] += dr * T[x]; Xi[x] += di * T[x]; }
+						}
+					}
+					if (k == n - 1) {
+						const double a = kw * q->mo[p], c = cos(a) / q->mo[p], d = -sin(a) / q->mo[p];
+						sr += Xr[0] * c - Xi[0] * d;
+						si += Xr[0] * d + Xi[0] * c;
+						continue;
+					}
+					for (x = 0; x < q->x; x++) {
+						const size_t co = (size_t)p * q->x + x;
+						ch_node_t *t = &nd[k + 1];
+						const ch_link_t *l = &lk[k + 1];
+						double a, c, d, vr, vi;
+						if (l->vis[co] == 0.0) continue;
+						a = kw * q->mo[co];
+						c = l->w * cos(a) / q->mo[co]; d = -l->w * sin(a) / q->mo[co];
+						vr = Xr[x] * c - Xi[x] * d;
+						vi = Xr[x] * d + Xi[x] * c;
+						if (!tout) {
+							t->D[2 * ((size_t)x * t->m + p)] = vr;
+							t->D[2 * ((size_t)x * t->m + p) + 1] = vi;
+						}
+						else {
+							/* 着いた位置を隣の 2 点へ配る。先の経路の位相の傾き kap を
+							 * 戻してから補間する */
+							const double z = q->z[p] + l->d[x];
+							const double v = l->h[x] * ch_sinc(0.5 * kw * l->h[x]
+							                 * (l->d[x] / q->mo[co] + l->kap));
+							int lo = 0, hi = t->n - 1;
+							double wl;
+							if (z < t->z[0] - 0.5 * t->h[0] - 1e-12 ||
+							    z > t->z[hi] + 0.5 * t->h[hi] + 1e-12)
+								continue;
+							while (hi - lo > 1) {
+								const int md = (lo + hi) / 2;
+								if (t->z[md] <= z) lo = md; else hi = md;
+							}
+							wl = (hi == lo) ? 1.0 : (t->z[hi] - z) / (t->z[hi] - t->z[lo]);
+							wl = fmin(fmax(wl, 0.0), 1.0);
+							for (i = 0; i < 2; i++) {
+								const int to = i ? hi : lo;
+								const double ww = v * (i ? 1.0 - wl : wl);
+								double b, cb, sb;
+								if (ww == 0.0) continue;
+								b = kw * l->kap * (t->z[to] - z);
+								cb = cos(b); sb = sin(b);
+								t->D[2 * ((size_t)to * t->m + x)] += ww * (vr * cb - vi * sb);
+								t->D[2 * ((size_t)to * t->m + x) + 1] += ww * (vr * sb + vi * cb);
+							}
+						}
+					}
+				}
+			}
+			po.n = mark;
+			Hr[fi] = sr / (4.0 * GA_PI);
+			Hi[fi] = si / (4.0 * GA_PI);
+			if (sr != 0.0 || si != 0.0) any = 1;
+		}
+next:
+		fi = fend;
+	}
+	if (any) {      /* スペクトルを補間して逆 FFT (最短経路の遅れの端数は位相で) */
+		const int N = g->fftn;
+		const double t0 = (sdelay + m0 / GA_C0) * GA_FS, n0 = floor(t0), fr = t0 - n0;
+		double *re = (double *)calloc(2 * (size_t)N, sizeof(double)), *im;
+		int q;
+		if (!re) { rc = -1; goto done; }
+		im = re + N;
+		for (q = 0; q < N / 2; q++) {
+			const double f = (double)q * GA_FS / N, a = -2.0 * GA_PI * f * fr / GA_FS;
+			double hr, hi;
+			if (f <= GA_CH_FLO) {              /* 直流では実数 */
+				hr = Hr[0]; hi = Hi[0] * f / GA_CH_FLO;
+			}
+			else if (f >= GA_CH_FHI) {         /* 有効帯域の上 : なめらかに 0 へ */
+				const double v = 0.5 + 0.5 * cos(GA_PI * (f - GA_CH_FHI)
+				                                 / (0.5 * GA_FS - GA_CH_FHI));
+				hr = Hr[NF - 1] * v; hi = Hi[NF - 1] * v;
+			}
+			else {
+				const double u = log(f / GA_CH_FLO) / lstep;
+				int j = (int)u - 1, c, d;
+				if (j < 0) j = 0;
+				if (j > NF - 4) j = NF - 4;
+				hr = hi = 0.0;
+				for (c = 0; c < 4; c++) {
+					double L = 1.0;
+					for (d = 0; d < 4; d++)
+						if (d != c) L *= (u - (j + d)) / (c - d);
+					hr += L * Hr[j + c]; hi += L * Hi[j + c];
+				}
+			}
+			re[q] = hr * cos(a) - hi * sin(a);
+			im[q] = hr * sin(a) + hi * cos(a);
+			if (q > 0) { re[N - q] = re[q]; im[N - q] = -im[q]; }
+			else im[0] = 0.0;
+		}
+		ga_fft(g, re, im, 1);
+		{       /* 直前へのにじみ (帯域制限ぶん) も含めて置く */
+			const int pre = 64, len = g->nsamples;
+			const int lo = ((int)n0 - pre > 0) ? (int)n0 - pre : 0;
+			tk->nlo = lo; tk->nhi = len - 1;
+			tk->x = (double *)malloc((size_t)(len - lo) * sizeof(double));
+			if (tk->x)
+				for (q = lo; q < len; q++) {
+					int c = q - (int)n0;
+					if (c < 0) c += N;
+					tk->x[q - lo] = re[c] / N;
+				}
+			else rc = -1;
+		}
+		free(re);
+		if (rc == 0) rc = 1;
+	}
+done:
+	free(po.p);
+	free(Hr);
+	free(nd);
+	free(lk);
+	return rc;
+}
+
 
 #define GA_DIF_BATCH 256        /* 一度に積分して保持する経路族の数 */
 
@@ -1418,12 +2132,18 @@ int ga_dif_threads(void)
 }
 
 /* 1 本積分し、作業列から結果の範囲だけを写し取って作業列を 0 に戻す */
-static void task_run(const ga_t *g, double *dif, double sdelay, dif_task_t *k)
+static void task_run(const ga_t *g, const ga_hop_t *hop, double *dif, double sdelay,
+                     dif_task_t *k)
 {
 	int hit;
 	k->nlo = g->nsamples; k->nhi = -1;
 	k->z1 = k->z2 = 0.0;
 	k->x = NULL; k->oom = 0;
+	if (k->nch) {
+		const int rc = chain_run(g, hop, k, sdelay);
+		k->oom = (rc < 0) ? -rc : 0;
+		return;
+	}
 	if (k->gap)
 		hit = dif_integrate_gap(g, dif, k->e1, k->e2, k->mid, &k->Sv, &k->Rv, sdelay,
 		                        &k->nlo, &k->nhi, &k->z1, &k->z2, 0);
@@ -1443,6 +2163,37 @@ static void task_run(const ga_t *g, double *dif, double sdelay, dif_task_t *k)
 	memset(dif + k->nlo, 0, (size_t)(k->nhi - k->nlo + 1) * sizeof(double));
 }
 
+/* 鎖の波形を band[] へ : 係数は最短経路の通過点で評価する */
+static void chain_flush(ga_t *g, int si, double *band, const ga_hop_t *hop,
+                        const dif_task_t *k)
+{
+	const ga_edge_t *e = k->e1;
+	double Z1[3], Zp[3], Z[3], fM[GA_NBAND], f[GA_NBAND], d[3], L;
+	int i, b, c;
+	for (b = 0; b < GA_NBAND; b++) fM[b] = 1.0;
+	edge_point(e, k->zc[0], Z1);
+	for (c = 0; c < 3; c++) d[c] = Z1[c] - k->Sv.p[c];
+	L = sqrt(dot3(d, d));
+	memcpy(Zp, Z1, sizeof(Zp));
+	for (i = 1; i < k->nch; i++) {
+		const ga_hop_t *h = &hop[k->hop[i - 1]];
+		dif_end_t m;
+		e = &g->edge[h->j];
+		edge_point(e, k->zc[i], Z);
+		memcpy(m.p, Zp, sizeof(m.p));
+		m.ref = h->mid;
+		if (h->mid >= 0) ga_surf_mirror(&g->surf[h->mid], Zp, m.p);
+		for (c = 0; c < 3; c++) d[c] = Z[c] - m.p[c];
+		L += sqrt(dot3(d, d));
+		end_factor(g, &m, Z, f);
+		for (b = 0; b < GA_NBAND; b++) fM[b] *= f[b];
+		memcpy(Zp, Z, sizeof(Zp));
+	}
+	for (c = 0; c < 3; c++) d[c] = k->Rv.p[c] - Zp[c];
+	L += sqrt(dot3(d, d));
+	amp_flush(g, si, band, &k->Sv, &k->Rv, Z1, Zp, L, fM, k->x, k->nlo, k->nhi);
+}
+
 /* たまった仕事 task[0..n-1] を積分し、band[] へ足す。
  *
  * 積分だけを並列にする : 仕事ごとの積分は他と独立で、スレッドごとの作業列
@@ -1450,7 +2201,8 @@ static void task_run(const ga_t *g, double *dif, double sdelay, dif_task_t *k)
  * band[] への足し込みは 1 スレッドで仕事の番号順に行うので、浮動小数点の
  * 加算の順序はスレッド数や割り当てに依らず、結果はビット一致する
  * (リダクションを使わない — 検証 F)。 */
-static int tasks_flush(ga_t *g, int ri, int si, double *band, dif_task_t *task, int n)
+static int tasks_flush(ga_t *g, const ga_hop_t *hop, int ri, int si, double *band,
+                       dif_task_t *task, int n)
 {
 	const double sdelay = g->srcdelay[si];
 	int i, oom = 0;
@@ -1462,14 +2214,18 @@ static int tasks_flush(ga_t *g, int ri, int si, double *band, dif_task_t *task, 
 #ifdef _OPENMP
 		th = omp_get_thread_num();
 #endif
-		task_run(g, g->dif + (size_t)th * g->nsamples, sdelay, &task[i]);
+		task_run(g, hop, g->dif + (size_t)th * g->nsamples, sdelay, &task[i]);
 	}
 	for (i = 0; i < n; i++) {
 		const dif_task_t *k = &task[i];
 		double Z1[3], Z2[3];
-		if (k->oom) oom = 1;
+		if (k->oom && !oom) oom = k->oom;
 		if (!k->x) continue;
-		if (!oom) {
+		if (!oom && k->nch) {
+			chain_flush(g, si, band, hop, k);
+			g->recv[ri].ndiffn++;
+		}
+		else if (!oom) {
 			edge_point(k->e1, k->z1, Z1);
 			if (k->e2) edge_point(k->e2, k->z2, Z2);
 			else memcpy(Z2, Z1, sizeof(Z2));
@@ -1483,8 +2239,158 @@ static int tasks_flush(ga_t *g, int ri, int si, double *band, dif_task_t *task, 
 		}
 		free(k->x);
 	}
-	if (oom) ga_err(g, "out of memory (diffraction waveforms)");
-	return oom;
+	if (oom == 1) ga_err(g, "out of memory (diffraction waveforms)");
+	if (oom == 2)
+		ga_err(g, "diffraction of order 3 or 4: more than %d integration steps on one "
+		       "edge (a source or receiver almost touches an edge?)", GA_CH_NGRID);
+	return oom != 0;
+}
+
+#define GA_CH_SEE  256          /* 端が見えるかを調べる稜線上の点の数 */
+#define GA_CH_SEE2 32           /* 区間が通るかを調べる点の数 (両側それぞれ) */
+
+/* 端 v が稜線 e のどこかを照らすか (楔の裏側・全部遮られる組を先に除く) */
+static int end_sees(const ga_t *g, const ga_edge_t *e, const dif_end_t *v)
+{
+	double z, r, th, Z[3];
+	const double a = fmax(0.0, v->zlo), b = fmin(e->len, v->zhi);
+	int i;
+	edge_local(e, v->p, &z, &r, &th);
+	if (r < 1e-9 || th > e->thw + 1e-12) return 0;
+	for (i = 0; i < GA_CH_SEE; i++) {
+		edge_point(e, a + (b - a) * (i + 0.5) / GA_CH_SEE, Z);
+		if (edge_open(g, e, Z) && end_visible(g, e, Z, v)) return 1;
+	}
+	return 0;
+}
+
+/* 稜線 e を照らす端だけを out に写す */
+static int seen_ends(const ga_t *g, const ga_edge_t *e, const dif_end_t *all, int n,
+                     dif_end_t *out)
+{
+	int i, m = 0;
+	n = live_ends(g, e, all, n, out);
+	for (i = 0; i < n; i++)
+		if (end_sees(g, e, &out[i])) out[m++] = out[i];
+	return m;
+}
+
+/* 区間 h がどこかで通るか */
+static int hop_open(const ga_t *g, const ga_hop_t *h)
+{
+	const ga_edge_t *e1 = &g->edge[h->i], *e2 = &g->edge[h->j];
+	ga_edge_t em = *e2;
+	double Z1[3], Z2[3], Z2m[3];
+	int i, j;
+	if (h->mid >= 0) edge_mirror(g, e2, h->mid, &em);
+	for (i = 0; i < GA_CH_SEE2; i++) {
+		edge_point(e1, e1->len * (i + 0.5) / GA_CH_SEE2, Z1);
+		for (j = 0; j < GA_CH_SEE2; j++) {
+			const double y = e2->len * (j + 0.5) / GA_CH_SEE2;
+			edge_point(e2, y, Z2);
+			edge_point(&em, y, Z2m);
+			if (h->gap ? gap_visible(g, e1, e2, h->mid, Z1, Z2, Z2m)
+			           : mid_visible(g, e1, h->mid, h->nf, Z1, Z2))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/* 3 次 (diffraction_order = 4 なら 4 次も) の鎖を全部並べて積分する。経路の数が
+ * GA_CH_PATHS を超えたら、黙って省かず失敗にする */
+static int chains(ga_t *g, int ri, int si, double *band, dif_task_t *task,
+                  const dif_end_t *as, int nas, const dif_end_t *ar, int nar)
+{
+	const size_t ne = (size_t)g->nsurf + 1;
+	dif_end_t *tab = (dif_end_t *)malloc(2 * ne * g->nedge * sizeof(dif_end_t));
+	int *cnt = (int *)malloc(2 * (size_t)g->nedge * sizeof(int));
+	ga_hop_t *hop = NULL;
+	int nhop = 0, cap = 0, i, j, mid, n, pass, rc = 0, nt = 0;
+	double total = 0.0, skip = 0.0; /* 多いと 32 bit に収まらない */
+	if (!tab || !cnt) {
+		ga_err(g, "out of memory (diffraction chains)");
+		free(tab);
+		free(cnt);
+		return 1;
+	}
+	for (i = 0; i < g->nedge; i++) {        /* 稜線ごとに、照らす音源側・受音点側の端 */
+		cnt[2 * i] = seen_ends(g, &g->edge[i], as, nas, tab + 2 * i * ne);
+		cnt[2 * i + 1] = seen_ends(g, &g->edge[i], ar, nar, tab + (2 * i + 1) * ne);
+	}
+	for (i = 0; i < g->nedge; i++)
+		for (j = 0; j < g->nedge; j++)
+			for (mid = -1; mid < g->nsurf; mid++) {
+				ga_hop_t h;
+				if (!hop_set(g, i, j, mid, &h) || !hop_open(g, &h)) continue;
+				if (nhop == cap) {
+					ga_hop_t *q;
+					cap = cap ? 2 * cap : 64;
+					q = (ga_hop_t *)realloc(hop, (size_t)cap * sizeof(ga_hop_t));
+					if (!q) {
+						ga_err(g, "out of memory (diffraction chains)");
+						free(hop);
+						free(tab);
+						free(cnt);
+						return 1;
+					}
+					hop = q;
+				}
+				hop[nhop++] = h;
+			}
+	for (pass = 0; pass < 2 && !rc; pass++) {       /* 1 回目は数えるだけ */
+		for (n = 3; n <= g->diffraction_order && !rc; n++) {
+			int c[3], lv = 0;
+			c[0] = -1;
+			while (lv >= 0 && !rc) {        /* 区間の並びを深さ優先で */
+				const dif_end_t *sv, *rv;
+				int ns, nr, a, b, nm;
+				for (c[lv]++; c[lv] < nhop; c[lv]++)
+					if (lv == 0 || hop[c[lv]].i == hop[c[lv - 1]].j) break;
+				if (c[lv] >= nhop) { lv--; continue; }
+				if (lv < n - 2) { c[++lv] = -1; continue; }
+				ns = cnt[2 * hop[c[0]].i];
+				nr = cnt[2 * hop[c[lv]].j + 1];
+				sv = tab + 2 * hop[c[0]].i * ne;
+				rv = tab + (2 * hop[c[lv]].j + 1) * ne;
+				for (i = 0, nm = 0; i <= lv; i++) nm += (hop[c[i]].mid >= 0);
+				for (a = 0; a < ns; a++)
+					for (b = 0; b < nr && !rc; b++) {
+						dif_task_t *q = &task[nt];
+						if (nm + (sv[a].ref >= 0) + (rv[b].ref >= 0) > g->diffraction_refl) {
+							if (pass == 0) skip += 1.0;
+							continue;
+						}
+						if (pass == 0) { total += 1.0; continue; }
+						q->e1 = &g->edge[hop[c[0]].i]; q->e2 = NULL;
+						q->mid = -1; q->gap = 0; q->nch = n;
+						for (i = 0; i <= lv; i++) q->hop[i] = c[i];
+						q->Sv = sv[a]; q->Rv = rv[b];
+						if (++nt == GA_CH_BATCH) {
+							rc = tasks_flush(g, hop, ri, si, band, task, nt);
+							nt = 0;
+						}
+					}
+			}
+		}
+		if (pass == 0)
+			ga_log(g, "point #%d: diffraction of order 3%s: %.0f edge paths to "
+			       "integrate; %.0f paths with more than %d specular reflections left "
+			       "out (acoustic.ga.diffraction_reflections)", ri + 1,
+			       (g->diffraction_order >= 4) ? " and 4" : "", total, skip,
+			       g->diffraction_refl);
+		if (pass == 0 && total > GA_CH_PATHS) {
+			ga_err(g, "acoustic.ga.diffraction_order = %d needs %.0f edge paths per "
+			       "source and receiver (limit %d); use a lower order, "
+			       "a smaller diffraction_reflections or fewer obstacles", g->diffraction_order, total, GA_CH_PATHS);
+			rc = 1;
+		}
+	}
+	if (!rc && nt > 0) rc = tasks_flush(g, hop, ri, si, band, task, nt);
+	free(hop);
+	free(tab);
+	free(cnt);
+	return rc;
 }
 
 /* 音源 si -> 受音点 ri の回折 (1 次、diffraction_order = 2 なら 2 次も。
@@ -1518,10 +2424,11 @@ int ga_diffraction(ga_t *g, int ri, int si, double *band)
 			for (j = 0; j < nr && !rc; j++) {
 				dif_task_t *q = &task[nt];
 				if (fmin(sv[i].zhi, rv[j].zhi) <= fmax(sv[i].zlo, rv[j].zlo)) continue;
+				q->nch = 0;
 				q->e1 = e; q->e2 = NULL; q->mid = -1; q->gap = 0;
 				q->Sv = sv[i]; q->Rv = rv[j];
 				if (++nt == GA_DIF_BATCH) {
-					rc = tasks_flush(g, ri, si, band, task, nt);
+					rc = tasks_flush(g, NULL, ri, si, band, task, nt);
 					nt = 0;
 				}
 			}
@@ -1532,17 +2439,20 @@ int ga_diffraction(ga_t *g, int ri, int si, double *band)
 		for (k2 = 0; k2 < g->nedge; k2++) {
 			const ga_edge_t *e2 = &g->edge[k2];
 			int mid;
-			if (k == k2 || e1->geom != e2->geom) continue;
+			if (e1->geom != e2->geom) continue;
 			nr = live_ends(g, e2, ar, nar, rv);
 			for (mid = -1; mid < g->nsurf; mid++) {
+				/* k == k2 は面を下りて床で反射し、同じ稜線へ戻る経路 (mid >= 0) */
+				if (mid < 0 && k == k2) continue;
 				if (mid >= 0 && !mid_live(g, e1->geom, mid)) continue;
 				for (i = 0; i < ns; i++)
 					for (j = 0; j < nr && !rc; j++) {
 						dif_task_t *q = &task[nt];
+						q->nch = 0;
 						q->e1 = e1; q->e2 = e2; q->mid = mid; q->gap = 0;
 						q->Sv = sv[i]; q->Rv = rv[j];
 						if (++nt == GA_DIF_BATCH) {
-							rc = tasks_flush(g, ri, si, band, task, nt);
+							rc = tasks_flush(g, NULL, ri, si, band, task, nt);
 							nt = 0;
 						}
 					}
@@ -1562,17 +2472,20 @@ int ga_diffraction(ga_t *g, int ri, int si, double *band)
 				for (i = 0; i < ns; i++)
 					for (j = 0; j < nr && !rc; j++) {
 						dif_task_t *q = &task[nt];
+						q->nch = 0;
 						q->e1 = e1; q->e2 = e2; q->mid = mid; q->gap = 1;
 						q->Sv = sv[i]; q->Rv = rv[j];
 						if (++nt == GA_DIF_BATCH) {
-							rc = tasks_flush(g, ri, si, band, task, nt);
+							rc = tasks_flush(g, NULL, ri, si, band, task, nt);
 							nt = 0;
 						}
 					}
 			}
 		}
 	}
-	if (!rc && nt > 0) rc = tasks_flush(g, ri, si, band, task, nt);
+	if (!rc && nt > 0) rc = tasks_flush(g, NULL, ri, si, band, task, nt);
+	if (!rc && g->diffraction_order >= 3)
+		rc = chains(g, ri, si, band, task, as, nas, ar, nar);
 	free(buf);
 	free(task);
 	return rc;
