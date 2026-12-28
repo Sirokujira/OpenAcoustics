@@ -98,6 +98,24 @@ int ga_write_metadata(ga_t *g)
 		}
 		fprintf(fp, "\n  ],\n");
 	}
+	if (g->mesh) {             /* 三角形メッシュの室 (追加キー) */
+		const ga_mesh_t *m = g->mesh;
+		int n;
+		fprintf(fp, "  \"room_mesh\": { \"triangles\": %d, \"volume_m3\": %.10g, "
+		        "\"surface_m2\": %.10g, \"image_faces\": %d, "
+		        "\"image_order_requested\": %d, \"parts\": [\n", m->nt, m->vol, m->stot,
+		        m->ngrp, m->order_req ? m->order_req : g->order);
+		for (n = 0; n < m->np; n++) {
+			fprintf(fp, "    { \"name\": ");
+			jput_str(fp, m->pt[n].name);
+			fprintf(fp, ", \"role\": %d, \"smooth\": %s, \"triangles\": %d, "
+			        "\"area_m2\": %.10g, \"alpha\": ", m->pt[n].role,
+			        m->pt[n].smooth ? "true" : "false", m->pt[n].nt, m->pt[n].area);
+			jput_darray(fp, m->pt[n].alpha, GA_NBAND);
+			fprintf(fp, " }%s\n", (n + 1 < m->np) ? "," : "");
+		}
+		fprintf(fp, "  ] },\n");
+	}
 	fprintf(fp, "  \"sample_rate\": %d,\n", GA_FS);
 	fprintf(fp, "  \"duration_s\": %.10g,\n", g->duration);
 	fprintf(fp, "  \"steps\": %d,\n", g->nsamples);
@@ -208,7 +226,7 @@ int ga_write_metadata(ga_t *g)
 	fprintf(fp, "  ],\n");
 	fprintf(fp, "  \"angle_dependent_absorption\": %s,\n",
 	        g->angle_dep ? "true" : "false");
-	fprintf(fp, "  \"reflecting_surfaces\": %d,\n", g->nsurf);
+	fprintf(fp, "  \"reflecting_surfaces\": %d,\n", g->nsurf - (g->mesh ? GA_NWALL : 0));
 	/* 1 次エッジ回折 (opt-in、追加キー) : 有効か・回折する稜線の数・
 	 * 室の壁の上にあって除いた稜線の数 (ga_diffr.c) */
 	fprintf(fp, "  \"diffraction\": %s,\n", g->diffraction ? "true" : "false");

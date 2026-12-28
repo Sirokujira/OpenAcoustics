@@ -94,6 +94,7 @@ void ga_free(ga_t *g)
 	free(g->brev); g->brev = NULL;
 	free(g->edge); g->edge = NULL;
 	free(g->dif);  g->dif  = NULL;
+	ga_mesh_free(g);
 }
 
 static int join_path(char *out, size_t cap, const char *dir, const char *name)

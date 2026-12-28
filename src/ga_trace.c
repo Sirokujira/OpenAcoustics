@@ -7,6 +7,10 @@
  * (壁→衝立→受音点 など) も同じ手順で扱える。軸平行の面の鏡映は 1 座標の
  * 反転、一般の平面は法線方向の反転。曲面 (楕円体・楕円柱・円錐台) は鏡面像を
  * 作れないので面集合に入らない (その反射は光線追跡が受け持つ — 下記)。
+ * 三角形メッシュの室 (ga_mesh.c) では、室の 6 面の代わりに、同じ平面でつながる
+ * 三角形の組が 1 枚ずつ入る。曲面を平らな面で近似した部位 (smooth) は入れない :
+ * 面を細かくするほど隣の像がほぼ同時に届いて振幅で足し合わさり、強くなりすぎる。
+ * 凹んだ室では壁も音を遮るので、3 の交差判定に室の三角形も加える。
  *
  *   1. 音源から始めて、面 s の音場側にある像だけを s で鏡映して深さを進める
  *      (Borish の枝刈り : 面の裏側にある像は、その面では反射できない)。
@@ -59,6 +63,9 @@
  * scattering、省略時は acoustic.ga.scattering — どちらも数値か配列)。
  * 抽選は基準確率 sref (バンド平均) で 1 回、バンド別はエネルギーの
  * 重み付けで実現する (ga.h と反射処理のコメント参照)。
+ *
+ * 三角形メッシュの室 : 室壁までの距離を ga_mesh_hit (木で探す) で求めるほかは同じ。
+ * smooth の部位では、三角形の中で補間した法線で反射する。
  */
 #include <math.h>
 #include <stdint.h>
@@ -106,6 +113,7 @@ static int seg_hits_box(const double p0[3], const double p1[3],
 static int any_obstacle_hits(const ga_t *g, const double p0[3], const double p1[3])
 {
 	int n;
+	if (g->mesh && ga_mesh_blocks(g->mesh, p0, p1)) return 1;     /* 凹んだ室の壁 */
 	for (n = 0; n < g->ngeom; n++) {
 		const ga_geom_t *o = &g->geom[n];
 		if (!o->ok) continue;
@@ -142,6 +150,7 @@ int ga_seg_hits(const ga_t *g, int n, const double p0[3], const double p1[3])
 int ga_seg_blocked(const ga_t *g, const double p0[3], const double p1[3], int skip)
 {
 	int n;
+	if (g->mesh && ga_mesh_blocks(g->mesh, p0, p1)) return 1;     /* 凹んだ室の壁 */
 	for (n = 0; n < g->ngeom; n++) {
 		const ga_geom_t *o = &g->geom[n];
 		if (n == skip || !o->ok) continue;
@@ -239,6 +248,7 @@ double ga_surf_front(const ga_surf_t *s, const double p[3])
 int ga_surf_contains(const ga_surf_t *s, const double X[3])
 {
 	int u, w;
+	if (s->mesh) return ga_mesh_contains(s->mesh, s->grp, X);
 	if (s->axis < 0) return surf_poly_contains(s, X);
 	u = (s->axis + 1) % 3; w = (s->axis + 2) % 3;
 	return X[u] >= s->lo[0] && X[u] <= s->hi[0] && X[w] >= s->lo[1] && X[w] <= s->hi[1];
@@ -256,7 +266,7 @@ typedef struct {
 	const double *sdir; /* 音源の指向性 a_b (GA_NBAND) / NULL = 無指向 (ADR-0014) */
 	const double *saim; /* 正規化した向き (sdir があるときだけ) */
 	double  sdelay;    /* 音源の発火時刻 [s] (到達は sdelay + r/c) */
-	long    nodes;
+	long    nodes, nmax;   /* 調べた像の候補の数と、その上限 */
 	int     truncated;
 	double *seen;      /* 重複除去 : 1 像あたり x, y, z, depth, 状態 の 5 要素 */
 	int     nseen, cseen;
@@ -345,7 +355,7 @@ static void img_visit(imgctx_t *c, double chain[][3], const int *seq, int depth)
 			X[0] = P[0] + t * (T[0] - P[0]);
 			X[1] = P[1] + t * (T[1] - P[1]);
 			X[2] = P[2] + t * (T[2] - P[2]);
-			if (!surf_poly_contains(s, X)) return;
+			if (!ga_surf_contains(s, X)) return;
 			pts[i][0] = X[0]; pts[i][1] = X[1]; pts[i][2] = X[2];
 			general = 1;
 			continue;
@@ -450,7 +460,7 @@ static void img_recurse(imgctx_t *c, double chain[][3], int *seq, int depth)
 		if (!s->img) continue;                 /* 曲面・面積 0 の面 */
 		if (depth > 0 && seq[depth - 1] == si) continue;
 		if (surf_front(s, chain[depth]) <= 1e-12) continue;
-		if (++c->nodes > GA_IMAGE_NODE_MAX) { c->truncated = 1; return; }
+		if (++c->nodes > c->nmax) { c->truncated = 1; return; }
 		surf_mirror(s, chain[depth], chain[depth + 1]);
 		seq[depth] = si;
 		img_recurse(c, chain, seq, depth + 1);
@@ -476,6 +486,7 @@ int ga_images(ga_t *g, int ri, int si, double *band)
 	c.src[2] = g->feedpos[3 * si + 2];
 	c.sgain  = g->srcgain[si];
 	c.sdelay = g->srcdelay[si];
+	c.nmax   = g->mesh ? (long)GA_MESH_IMAGE_MAX : GA_IMAGE_NODE_MAX;   /* メッシュ : 次数で抑えてある */
 	if (g->srcdir) {
 		const double *a = g->srcdir + (size_t)si * GA_NBAND;
 		int b, directional = 0;
@@ -652,7 +663,8 @@ int ga_rays(ga_t *g)
 
 	printf("solve: %d rays x %d source(s), image order %d over %d surfaces, "
 	       "%d samples at %d Hz, %d receivers (進捗は %d 分割)\n",
-	       g->nrays, g->nsrc, g->order, g->nsurf, g->nsamples, GA_FS, g->nrecv,
+	       g->nrays, g->nsrc, g->order, g->nsurf - (g->mesh ? GA_NWALL : 0), g->nsamples,
+	       GA_FS, g->nrecv,
 	       GA_PROG_TOTAL);
 	fflush(stdout);
 
@@ -703,9 +715,17 @@ int ga_rays(ga_t *g)
 		for (bounce = 0; bounce < GA_MAXBOUNCE; bounce++) {
 			int wsidx, waxis, osidx, oaxis, sidx, hitaxis;
 			double tw, tobs, thit, hn[3] = { 0.0, 0.0, 0.0 };
+			double fn[3] = { 0.0, 0.0, 0.0 }, mn[3];   /* メッシュ : 面の法線と補間した法線 */
 			int last = 0, r;
 
-			tw = wall_exit(g, p, d, &wsidx, &waxis);
+			if (g->mesh) {
+				const int t = ga_mesh_hit(g->mesh, p, d, &tw, fn, mn);
+				if (t < 0) { g->mesh->nlost++; break; }
+				if (tw < 1e-300) tw = 1e-300;       /* 角 : 進まずに次の面で反射する */
+				wsidx = g->mesh->surf[t];
+				waxis = -1;
+			}
+			else tw = wall_exit(g, p, d, &wsidx, &waxis);
 			if (!(tw > 0.0) || tw > 1e299) break;   /* 退化 : 打ち切る */
 			tobs = obstacle_entry(g, p, d, tw, &osidx, &oaxis, hn);
 			thit = tw;
@@ -714,6 +734,7 @@ int ga_rays(ga_t *g)
 			if (tobs > 0.0 && osidx >= 0) {
 				thit = tobs; sidx = osidx; hitaxis = oaxis;
 			}
+			else if (g->mesh) memcpy(hn, mn, sizeof(hn));
 			if (s + thit >= smax) { thit = smax - s; last = 1; }
 			if (thit <= 0.0) break;
 
@@ -768,6 +789,7 @@ int ga_rays(ga_t *g)
 				double ct  = (ax >= 0) ? fabs(d[ax]) : fabs(dn);
 				uint32_t q = (uint32_t)g->qidx * 3u;
 				int diffuse = 0;
+				const double d0[3] = { d[0], d[1], d[2] };
 				if (sf->axis == GA_SURF_CURVED) curved = 1;
 
 				for (b = 0; b < GA_NBAND; b++) {
@@ -805,6 +827,19 @@ int ga_rays(ga_t *g)
 						d[1] -= 2.0 * dn * hn[1];
 						d[2] -= 2.0 * dn * hn[2];
 					}
+				}
+				if (sf->mesh) {
+					/* 補間した法線で反射した向きが面の裏へ入る (すれすれの入射) なら、
+					 * 三角形そのものの法線でやり直す。以下の「面から離す」も面の法線で */
+					if (d[0] * fn[0] + d[1] * fn[1] + d[2] * fn[2] <= 1e-12) {
+						if (diffuse)
+							lambert_dir_n(d, fn, hash01(q + 1u), hash01(q + 2u));
+						else {
+							dn = d0[0] * fn[0] + d0[1] * fn[1] + d0[2] * fn[2];
+							for (b = 0; b < 3; b++) d[b] = d0[b] - 2.0 * dn * fn[b];
+						}
+					}
+					memcpy(hn, fn, sizeof(hn));
 				}
 				g->qidx++;
 				/* 面から僅かに離して自己交差を避ける */
@@ -847,6 +882,9 @@ int ga_rays(ga_t *g)
 	}
 	ga_log(g, "ray tracing: %d rays, %ld reflections, %ld receiver-sphere "
 	       "detections", g->nrays, g->nbounce, g->nray_detect);
+	if (g->mesh && g->mesh->nlost > 0)
+		ga_log(g, "warning: %ld ray(s) found no surface of the room mesh and were lost",
+		       g->mesh->nlost);
 	for (i = 0; i < g->nrecv; i++)
 		ga_log(g, "point #%d: %ld ray detections (sphere r = %.4g m)",
 		       i + 1, g->recv[i].nhit, g->recv[i].radius);

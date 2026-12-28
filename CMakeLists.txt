@@ -50,6 +50,7 @@ add_executable(ofdx_acoustic_fdtd
     src/input_ofd.c
     src/input_ofdx.c
     src/fdtd.c
+    src/mesh.c
     src/wav.c
     src/jsonout.c
 )
@@ -78,6 +79,7 @@ add_executable(ofdx_acoustic_ga
     src/ga_trace.c
     src/ga_shape.c
     src/ga_room.c
+    src/ga_mesh.c
     src/ga_diffr.c
     src/ga_synth.c
     src/ga_json.c

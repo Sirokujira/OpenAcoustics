@@ -3,6 +3,8 @@
  * ここで決まる物理量 :
  *   - 室 : .ofd のメッシュ範囲がそのまま直方体の室。格子は作らない
  *          (幾何音響は連続座標で計算する — 受音点も音源も丸めない)。
+ *          .ofdx の acoustic.room.mesh があれば、室は三角形メッシュ (ga_mesh.c)
+ *          になり、直方体の 6 面は使わない。
  *   - 境界 : バンド別の圧力反射係数 R_b = sqrt(1 - alpha_b)。幾何音響の
  *          標準的な「エネルギー反射率 = 1 - alpha」の定義そのもの。
  *          .ofdx で角度依存吸音を on にすると、局所反応境界として
@@ -10,7 +12,8 @@
  *          吸音表の**ランダム入射** alpha から Paris の式を逆に解いて決める。
  *   - 反射面 : 室の 6 面と障害物の面をまとめた surf[]。障害物は形状どおり
  *          (ga_shape.c) — 箱は軸平行の 6 面、三角柱・角錐台は平面多角形の面、
- *          曲面 (楕円体・楕円柱・円錐台) は材質だけを持つ 1 面。
+ *          曲面 (楕円体・楕円柱・円錐台) は材質だけを持つ 1 面。メッシュの室は、
+ *          同じ平面でつながる三角形ごとに 1 面、曲面の部位 (smooth) は 1 面。
  *          鏡像法も光線追跡もこのリストだけを見る。
  *   - 空気吸収 : ISO 9613-1 の減衰係数 [dB/m] をバンド中心周波数で評価する。
  *   - 計算時間 : T = clamp(1.5 * max_b T_Eyring(b), 0.5, 3.0) [s]。
@@ -117,6 +120,99 @@ static int geom_containing(const ga_t *g, double x, double y, double z)
 		if (ga_solid_inside(o, x, y, z)) return n;
 	}
 	return -1;
+}
+
+/* 音源・受音点がメッシュの室の中にあり、壁に載っていないか。だめなら理由を出して 0 */
+static int in_mesh_room(ga_t *g, const char *what, int no, double x, double y, double z)
+{
+	const double p[3] = { x, y, z };
+	if (!ga_mesh_inside(g->mesh, p)) {
+		ga_err(g, "%s #%d (%.4g, %.4g, %.4g) is outside the room mesh "
+		       "(.ofdx acoustic.room.mesh)", what, no, x, y, z);
+		return 0;
+	}
+	if (ga_mesh_distance(g->mesh, p) < 1e-3) {
+		ga_err(g, "%s #%d (%.4g, %.4g, %.4g) lies on the room mesh — move it at least "
+		       "1 mm into the room", what, no, x, y, z);
+		return 0;
+	}
+	return 1;
+}
+
+/* メッシュの室の反射面を surf[si..] に足す : 平らな面は組ごとに 1 枚 (鏡像法に
+ * 入る)、smooth の部位は材質だけを持つ 1 枚 (反射はレイだけが運ぶ)。足した数を返す */
+static int mesh_surfaces(ga_t *g, int si)
+{
+	static const int role_wall[5] = { 0, GA_ZP, GA_YM, GA_XM, GA_ZM };
+	ga_mesh_t *m = g->mesh;
+	const int s0 = si;
+	int i, k, b, p;
+	for (p = 0; p < m->np; p++) {              /* 部位の材質 : 省略なら role の行 */
+		ga_mpart_t *q = &m->pt[p];
+		const int w = role_wall[q->role];
+		for (b = 0; b < GA_NBAND; b++) {
+			if (!q->has_alpha) q->alpha[b] = g->alpha[w][b];
+			if (!q->has_scat)
+				q->scatter[b] = (g->wall_scatter[w][0] >= 0.0) ? g->wall_scatter[w][b]
+				                                               : g->scatter[b];
+		}
+		ga_log(g, "room mesh: part #%d%s%s alpha = [%.4g %.4g %.4g %.4g %.4g %.4g %.4g] "
+		       "(%s), scattering = [%.4g %.4g %.4g %.4g %.4g %.4g %.4g]", p + 1,
+		       q->name[0] ? " " : "", q->name, q->alpha[0], q->alpha[1], q->alpha[2],
+		       q->alpha[3], q->alpha[4], q->alpha[5], q->alpha[6],
+		       q->has_alpha ? "its own" : "from its role", q->scatter[0], q->scatter[1],
+		       q->scatter[2], q->scatter[3], q->scatter[4], q->scatter[5], q->scatter[6]);
+	}
+	for (i = 0; i < m->ngrp + m->np; i++) {
+		const int t = (i < m->ngrp) ? m->gtri[m->gstart[i]] : -1;
+		ga_surf_t *s = &g->surf[si];
+		p = (t >= 0) ? m->part[t] : i - m->ngrp;
+		if (t < 0 && !m->pt[p].smooth) continue;
+		s->axis = (t >= 0) ? GA_SURF_PLANE : GA_SURF_CURVED;
+		s->img  = (t >= 0);
+		s->wall = s->geom = -1;
+		s->mesh = m;
+		s->grp  = (t >= 0) ? i : -1;
+		s->part = p;
+		if (t >= 0) {
+			const double *x = m->v + 3 * (size_t)m->t[3 * (size_t)t];
+			memcpy(s->n, m->n + 3 * (size_t)t, sizeof(s->n));
+			s->dpl = x[0] * s->n[0] + x[1] * s->n[1] + x[2] * s->n[2];
+		}
+		for (b = 0; b < GA_NBAND; b++) {
+			s->alpha[b]   = m->pt[p].alpha[b];
+			s->refl[b]    = sqrt(1.0 - s->alpha[b]);
+			s->scatter[b] = m->pt[p].scatter[b];
+		}
+		if (t >= 0)
+			for (k = m->gstart[i]; k < m->gstart[i + 1]; k++) m->surf[m->gtri[k]] = si;
+		else
+			for (k = 0; k < m->pt[p].nt; k++) m->surf[m->pt[p].t0 + k] = si;
+		si++;
+	}
+	return si - s0;
+}
+
+/* 鏡像法が調べる像の候補 (面 n 枚・次数 k で n + n (n-1) + ...) が上限を超えないように
+ * 次数を下げる。下げた分の反射は、数え落とさずレイが運ぶ (g->order は両方が見る) */
+static void limit_order(ga_t *g)
+{
+	double nf = 0.0, c, sum;
+	int n, k;
+	for (n = 0; n < g->nsurf; n++) nf += g->surf[n].img;
+	c = sum = nf;
+	for (k = 1; k < g->order; k++) {
+		c *= nf - 1.0;
+		sum += c;
+		if (sum > GA_MESH_IMAGE_MAX) break;
+	}
+	if (k >= g->order) return;
+	ga_log(g, "warning: image_order = %d over %.0f flat faces would need more than %g image "
+	       "candidates per source and receiver — lowered to %d; the rays carry the "
+	       "reflections above it (statistical instead of exact)", g->order, nf,
+	       GA_MESH_IMAGE_MAX, k);
+	g->mesh->order_req = g->order;
+	g->order = k;
 }
 
 /* 名前 → ファイル名に使える形 (FDTD 側 fdtd.c と同じ規則) */
@@ -244,7 +340,11 @@ int ga_setup(ga_t *g)
 			return 1;
 		}
 	}
-	if (ga_room_measure(g, swall)) return 1;
+	if (g->mesh) {             /* 三角形メッシュの室 : 点検と前処理 (ga_mesh.c) */
+		if (ga_mesh_prepare(g)) return 1;
+		for (w = 0; w < GA_NWALL; w++) swall[w] = 0.0;
+	}
+	else if (ga_room_measure(g, swall)) return 1;
 	stot = g->area;
 
 	/* ── 使用する音源集合 (複数音源の契約 : ADR-0010) ──
@@ -320,6 +420,7 @@ int ga_setup(ga_t *g)
 			       g->z0, g->z1);
 			return 1;
 		}
+		if (g->mesh && !in_mesh_room(g, "feed", si2 + 1, sx, sy, sz)) return 1;
 		n = geom_containing(g, sx, sy, sz);
 		if (n >= 0) {
 			ga_err(g, "feed #%d position (%.4g, %.4g, %.4g) is inside rigid "
@@ -341,6 +442,7 @@ int ga_setup(ga_t *g)
 			       g->z0, g->z1);
 			return 1;
 		}
+		if (g->mesh && !in_mesh_room(g, "point", r + 1, rv->x, rv->y, rv->z)) return 1;
 		n = geom_containing(g, rv->x, rv->y, rv->z);
 		if (n >= 0) {
 			ga_err(g, "point #%d (%.4g, %.4g, %.4g) is inside rigid geometry "
@@ -414,6 +516,7 @@ int ga_setup(ga_t *g)
 			nmax += (o->kind == GA_SOLID_BOX) ? 6
 			      : (o->kind == GA_SOLID_POLY) ? o->nface : 1;
 		}
+		if (g->mesh) nmax += g->mesh->ngrp + g->mesh->np;
 		g->surf = (ga_surf_t *)calloc((size_t)nmax, sizeof(ga_surf_t));
 		if (!g->surf) {
 			ga_err(g, "out of memory (%d reflecting surfaces)", nmax);
@@ -436,7 +539,7 @@ int ga_setup(ga_t *g)
 			}
 			s->wall = w;
 			s->geom = -1;
-			s->img  = 1;
+			s->img  = (g->mesh == NULL);         /* メッシュの室では使わない (材質の表示だけ) */
 		}
 		for (n = 0; n < g->ngeom; n++) {
 			ga_geom_t *o = &g->geom[n];
@@ -505,7 +608,9 @@ int ga_setup(ga_t *g)
 				}
 			}
 		}
+		if (g->mesh) si += mesh_surfaces(g, si);
 		g->nsurf = si;
+		if (g->mesh) limit_order(g);
 	}
 
 	/* ── 散乱の抽選の基準確率 sref とバンド一様フラグ ──
@@ -538,6 +643,10 @@ int ga_setup(ga_t *g)
 		double amax = ga_alpha_stat(ga_zeta_from_alpha(2.0));   /* 山の高さ */
 		for (n = 0; n < g->nsurf; n++) {
 			ga_surf_t *s = &g->surf[n];
+			if (s->mesh && n > 0 && s[-1].mesh && s[-1].part == s->part) {
+				memcpy(s->zeta, s[-1].zeta, sizeof(s->zeta));     /* 同じ材質 */
+				continue;
+			}
 			for (b = 0; b < GA_NBAND; b++) {
 				double a = s->alpha[b];
 				if (a > amax) { a = amax; clamped = 1; }
@@ -597,6 +706,9 @@ int ga_setup(ga_t *g)
 		for (w = 0; w < GA_NWALL; w++) sa += swall[w] * g->alpha[w][b];
 		for (n = 0; n < g->ngeom; n++)
 			if (g->geom[n].fill_role) sa += g->geom[n].fill_area * g->geom[n].mat_alpha[b];
+		if (g->mesh)
+			for (n = 0; n < g->mesh->np; n++)
+				sa += g->mesh->pt[n].area * g->mesh->pt[n].alpha[b];
 		amean = sa / stot;
 		air4 = 4.0 * g->air_e[b] * g->vol;
 		if (amean >= 1.0 - 1e-12) {
@@ -688,6 +800,11 @@ int ga_setup(ga_t *g)
 		dw[2] = rv->y - g->y0; dw[3] = g->y1 - rv->y;
 		dw[4] = rv->z - g->z0; dw[5] = g->z1 - rv->z;
 		for (i = 0; i < 6; i++) if (0.9 * dw[i] < lim) lim = 0.9 * dw[i];
+		if (g->mesh) {
+			const double p[3] = { rv->x, rv->y, rv->z };
+			d = 0.9 * ga_mesh_distance(g->mesh, p);
+			if (d < lim) lim = d;
+		}
 		for (si2 = 0; si2 < g->nsrc; si2++) {
 			d = sqrt((rv->x - g->feedpos[3 * si2 + 0])
 			           * (rv->x - g->feedpos[3 * si2 + 0])
@@ -794,8 +911,16 @@ int ga_setup(ga_t *g)
 					       g->surf[w].scatter[6]);
 		}
 	}
-	ga_log(g, "reflecting surfaces: %d (room 6 + %d obstacle faces)",
-	       g->nsurf, g->nsurf - GA_NWALL);
+	if (g->mesh) {
+		int nc = 0;
+		for (n = 0; n < g->mesh->np; n++) nc += g->mesh->pt[n].smooth;
+		ga_log(g, "reflecting surfaces: %d flat faces and %d curved part(s) of the room "
+		       "mesh + %d obstacle faces", g->mesh->ngrp, nc,
+		       g->nsurf - GA_NWALL - g->mesh->ngrp - nc);
+	}
+	else
+		ga_log(g, "reflecting surfaces: %d (room 6 + %d obstacle faces)",
+		       g->nsurf, g->nsurf - GA_NWALL);
 	ga_log(g, "geometric acoustics: image order %d, %d rays, "
 	       "%d samples at %d Hz (%.4g s), echogram %d bins of %.4g ms",
 	       g->order, g->nrays, g->nsamples, GA_FS, g->duration,
