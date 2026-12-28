@@ -2189,12 +2189,126 @@ if d2_run ga_d2_absent ga_diffr2 's/x/x/' '/"diffraction_order"/d; s/"diffractio
 else
 	say_ng "diffr2 opt-in"
 fi
-if d2_run ga_d2_bad ga_diffr2 's/x/x/' 's/"diffraction_order": 2/"diffraction_order": 3/'; then
+if d2_run ga_d2_bad ga_diffr2 's/x/x/' 's/"diffraction_order": 2/"diffraction_order": 5/'; then
 	say_ng "diffr2 bad order exit" " (should fail)"
-elif grep -q "diffraction_order = 3 is out of range" "$WORK/ga_d2_bad/stderr.log"; then
+elif grep -q "diffraction_order = 5 is out of range" "$WORK/ga_d2_bad/stderr.log"; then
 	say_ok "diffr2 bad order exit" " (refused with the reason)"
 else
 	say_ng "diffr2 bad order exit" " (no reason on stderr)"
+fi
+# 3 次・4 次の回折 (平行な稜線の鎖)。導出は ga_diffr_high.ofd / ga_diffr_high_floor.ofd
+gtd3_mag() {   # gtd3_mag <f> : 高さの違う衝立 2 枚を越える 3 重の GTD
+	awk -v f="$1" -v pi="$PI" '
+	function D(a, b) { return sin(pi / n) / (n * sqrt(2 * pi * k)) * \
+		(1 / (cos(pi / n) - cos((b - a) / n)) + 1 / (cos(pi / n) - cos((b + a) / n))) }
+	BEGIN { n = 1.5; k = 2 * pi * f / 343;
+		s0 = sqrt(29); s1 = 7 * sqrt(2); s2 = 1; s3 = sqrt(20);
+		v = 0.5 * D(atan2(2, 5), 1.25 * pi) * D(0.25 * pi, 1.5 * pi) * D(0, 1.5 * pi - atan2(1, 2)) \
+		    / (4 * pi * sqrt(s0 * s1 * s2 * s3 * (s0 + s1 + s2 + s3)));
+		printf "%.10e", (v < 0) ? -v : v }'
+}
+ga_run ga_diffr_high ga_diffr_high.ofd ga_diffr_high.ofdx && {
+	d="$WORK/ga_diffr_high"
+	dump "$d/rir.wav" > "$d/r.txt"
+	for f in 2000 4000; do
+		chk "diffr3 GTD $f Hz" "$(ga_mag "$d/r.txt" $f)" "$(gtd3_mag $f)" 0.04
+	done
+	if d2_run ga_dh_two ga_diffr_high 's/x/x/' 's/"diffraction_order": 3/"diffraction_order": 2/' &&
+	   grep -q "warning: point #1 received no energy" "$WORK/ga_dh_two/solver.log" &&
+	   ! grep -q -e "paths are not included" -e "not parallel" "$WORK/ga_dh_two/solver.log" &&
+	   grep -q '"diffraction_order": 3,' "$d/metadata.json" &&
+	   grep -q "0 of 6 edge pairs are not parallel" "$d/solver.log" &&
+	   grep -q "order 3 along parallel edges from 1 path" "$d/solver.log"; then
+		say_ok "diffr3 opt-in / log" " (2 次までは無音、3 次は 1 経路)"
+	else
+		say_ng "diffr3 opt-in / log"
+	fi
+}
+# 厚さ 2 mm の衝立 : 上端の 2 本の間を往復する 4 次まで入れると、厚さ 0 の半平面の
+# 厳密解に近づく (2 次までは -5 %、4 次まで入れて -1.3 %。残りは 6 次以上)
+if d2_run ga_dh_thin ga_diffr2_thin 's/19.99 20.01/19.999 20.001/' \
+       's/"diffraction_order": 2/"diffraction_order": 4/'; then
+	dump "$WORK/ga_dh_thin/rir.wav" > "$WORK/ga_dh_thin/r.txt"
+	for f in 500 1000 2000; do
+		chk "diffr4 half plane $f Hz" "$(ga_mag "$WORK/ga_dh_thin/r.txt" $f)" "$(half_plane $f)" 0.025
+	done
+else
+	say_ng "diffr4 half plane" " (solver failed)"
+fi
+# 床に立てた衝立 2 枚 = 床で鏡映した全空間。side は 2 次でも比べる
+dh_pair() {   # dh_pair <名前> <case の接尾辞> <次数> <受音点> <f...>
+	n="$1"; t="$2"; o="$3"; q="$4"; shift 4
+	for m in floor mirror; do
+		[ -f "$WORK/ga_dh_$m$t/rir_side.wav" ] ||
+		d2_run "ga_dh_$m$t" "ga_diffr_high_$m" 's/x/x/' \
+		       "s/\"diffraction_order\": 4/\"diffraction_order\": $o/" ||
+			{ say_ng "$n" " (solver failed)"; return; }
+	done
+	w=rir_side.wav; [ "$q" = behind ] && w=rir.wav
+	for m in floor mirror; do dump "$WORK/ga_dh_$m$t/$w" > "$WORK/ga_dh_$m$t/$q.txt"; done
+	for f in "$@"; do
+		chk "$n $f Hz" "$(ga_mag "$WORK/ga_dh_floor$t/$q.txt" $f)" \
+		    "$(ga_mag "$WORK/ga_dh_mirror$t/$q.txt" $f)" "$DH_TOL"
+	done
+}
+rm -rf "$WORK/ga_dh_floor4" "$WORK/ga_dh_mirror4" "$WORK/ga_dh_floor2" "$WORK/ga_dh_mirror2"
+DH_TOL=0.01
+dh_pair "diffr4 via floor" 4 4 behind 250 1000 4000
+DH_TOL=0.002
+# 2 次 : 面を下りて床で反射し同じ稜線へ戻る経路を落とすと 0.7〜0.8 % ずれる
+dh_pair "diffr2 same edge" 2 2 side 125 300
+# 相反性 (4 次まで) : 音源と behind を入れ替える
+if d2_run ga_dh_recip ga_diffr_high_floor \
+       's/^feed = .*/feed = z 10.05 11.05 11.4 1.0 0.0 50.0/; s/^point = .* # behind/point = z 3.05 8.05 11.25 # behind/; /# side/d' 's/x/x/'; then
+	dump "$WORK/ga_dh_recip/rir.wav" > "$WORK/ga_dh_recip/r.txt"
+	for f in 1000 4000; do
+		chk "diffr4 reciprocity $f Hz" "$(ga_mag "$WORK/ga_dh_recip/r.txt" $f)" \
+		    "$(ga_mag "$WORK/ga_dh_floor4/behind.txt" $f)" 0.01
+	done
+else
+	say_ng "diffr4 reciprocity" " (solver failed)"
+fi
+# 同じ高さの衝立 : 稜線が互いの影の境界に厳密に載り、かすめる区間を 1/2 (両側なら
+# 1/4) と数える。全音場は高さについて連続なので、衝立 2 を 1 mm 上げた / 下げた
+# 計算 (かすめる区間が無く、代わりに回折の項が鋭い山になる) の平均と一致する
+eq_run() {   # eq_run <case> <衝立 2 の上端>
+	d2_run "$1" ga_diffr_high_mirror \
+	    "/^feed = .* 8.75 /d; s/^geometry = 1 1 5.0 5.4 .*/geometry = 1 1 5.0 5.4 0.0 20.0 0.0 12.5/; s/^geometry = 1 1 8.0 8.4 .*/geometry = 1 1 8.0 8.4 0.0 20.0 0.0 $2/; /# side/d" 's/x/x/' &&
+	dump "$WORK/$1/rir.wav" > "$WORK/$1/r.txt"
+}
+if eq_run ga_dh_eq 12.5 && eq_run ga_dh_eqp 12.501 && eq_run ga_dh_eqm 12.499; then
+	for f in 250 500; do
+		e=$(awk -v a="$(ga_mag "$WORK/ga_dh_eqp/r.txt" $f)" -v b="$(ga_mag "$WORK/ga_dh_eqm/r.txt" $f)" \
+		        'BEGIN { printf "%.10e", (a + b) / 2 }')
+		chk "diffr4 equal heights $f Hz" "$(ga_mag "$WORK/ga_dh_eq/r.txt" $f)" "$e" 0.04
+	done
+else
+	say_ng "diffr4 equal heights" " (solver failed)"
+fi
+# 反射回数の上限 : 省いた経路の数を log に出し、範囲外の値は非零終了。
+# 幅の限られた衝立 2 枚は、床に接する 4 本を除いて 1 枚に 8 本 (上端 4、縦 4)。
+# 全 16 本の組は 120、平行な組は x・y 方向が各 C(4,2) = 6、縦が C(8,2) = 28 の計 40
+# なので、3 次以上の対象外は 80 組。経路の数は上限を超えるので非零終了
+if d2_run ga_dh_refl0 ga_diffr_high_floor '/# side/d' 's/"diffraction_reflections": 5/"diffraction_reflections": 0/' &&
+   grep -q ": 2 edge paths to integrate; 22 paths with more than 0 specular" "$WORK/ga_dh_refl0/solver.log" &&
+   ! d2_run ga_dh_refl6 ga_diffr_high_floor 's/x/x/' 's/"diffraction_reflections": 5/"diffraction_reflections": 6/' &&
+   grep -q "diffraction_reflections = 6 is out of range" "$WORK/ga_dh_refl6/stderr.log" &&
+   ! d2_run ga_dh_many ga_diffr_high_floor 's/ 0\.0 20\.0 10\.0 1/ 4.0 13.0 10.0 1/' 's/1, 1, 1, 1, 1, 1/0, 0, 0, 0, 0, 0/' &&
+   grep -q "80 of 120 edge pairs are not parallel" "$WORK/ga_dh_many/solver.log" &&
+   grep -q "needs more than 20000 edge paths" "$WORK/ga_dh_many/stderr.log"; then
+	say_ok "diffr4 reflection limit" " (省いた数を log に出す、6 と 20000 経路超は拒否)"
+else
+	say_ng "diffr4 reflection limit"
+fi
+# 並列にするのは鎖ごとの計算だけなので、スレッド数によらずビット一致
+mkdir -p "$WORK/ga_dh_t1"
+cp "$SRC/ga_diffr_high_floor.ofd" "$SRC/ga_diffr_high_floor.ofdx" "$WORK/ga_dh_t1/"
+if OMP_NUM_THREADS=1 "$GA_SOLVER" "$WORK/ga_dh_t1" > /dev/null 2>&1 &&
+   cmp -s "$WORK/ga_dh_t1/rir.wav" "$WORK/ga_dh_floor4/rir.wav" &&
+   cmp -s "$WORK/ga_dh_t1/rir_side.wav" "$WORK/ga_dh_floor4/rir_side.wav"; then
+	say_ok "diffr4 thread invariance" " (1 スレッドとビット一致)"
+else
+	say_ng "diffr4 thread invariance"
 fi
 # 床に立てた衝立 = 床で鏡映した全空間 (稜線の間での反射を含む)
 ga_run ga_diffr2_floor ga_diffr2_floor.ofd ga_diffr2_floor.ofdx &&

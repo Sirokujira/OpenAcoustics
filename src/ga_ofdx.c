@@ -20,7 +20,8 @@
  *   ga = { image_order, rays, temperature_c, humidity_percent, pressure_kpa,
  *          air_absorption, receiver_radius_m, duration_s, scattering,
  *          angle_dependent_absorption, obstacles, diffraction,
- *          diffraction_order, diffraction_between_obstacles }
+ *          diffraction_order, diffraction_between_obstacles,
+ *          diffraction_reflections }
  *       幾何音響ソルバー固有の設定。すべて省略可 (省略時は既定値)。
  */
 #include <math.h>
@@ -835,20 +836,31 @@ static int parse_ga(ga_t *g, js_t *j)
 		}
 		else if (!strcmp(key, "diffraction_between_obstacles")) {
 			/* 別々の障害物の稜線の間の 2 次回折。既定 false。diffraction = true と
-			 * diffraction_order = 2 のときだけ効く (効かない指定は setup が warning) */
+			 * diffraction_order >= 2 のときだけ効く (効かない指定は setup が warning) */
 			if (jbool(j, &bv)) return 1;
 			g->diffraction_gap = bv;
 		}
 		else if (!strcmp(key, "diffraction_order")) {
 			/* 回折の次数 : 1 (既定) = 稜線 1 本、2 = 同じ障害物の面で
-			 * つながる稜線 2 本も。diffraction = true のときだけ効く */
+			 * つながる稜線 2 本も、3・4 = 平行な稜線の鎖も。diffraction = true のときだけ効く */
 			if (jnumber(j, &v)) return 1;
-			if (v != 1.0 && v != 2.0) {
+			if (v != 1.0 && v != 2.0 && v != 3.0 && v != 4.0) {
 				ga_err(g, ".ofdx acoustic.ga.diffraction_order = %g is out of "
-				       "range (1 or 2)", v);
+				       "range (1, 2, 3 or 4)", v);
 				return 1;
 			}
 			g->diffraction_order = (int)v;
+		}
+		else if (!strcmp(key, "diffraction_reflections")) {
+			/* 3 次・4 次の回折の 1 本の経路に含む鏡面反射の上限 (稜線の前・間・後の
+			 * 合計)。5 = 全部 */
+			if (jnumber(j, &v)) return 1;
+			if (v != floor(v) || v < 0.0 || v > 5.0) {
+				ga_err(g, ".ofdx acoustic.ga.diffraction_reflections = %g is out of "
+				       "range (integer 0..5)", v);
+				return 1;
+			}
+			g->diffraction_refl = (int)v;
 		}
 		else if (!strcmp(key, "receiver_radius_m")) {
 			if (jnumber(j, &v)) return 1;

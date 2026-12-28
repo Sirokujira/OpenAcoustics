@@ -192,6 +192,7 @@ typedef struct {
 	int    ndiff;                    /* 回折が届いた (音源, 稜線, 反射の並び) の組の数 */
 	int    ndiff2;                   /* 2 次回折が届いた (音源, 稜線の対, 反射) の組の数 */
 	int    ndiff_gap;                /* 自由空間を渡る 2 次回折の経路族の数 */
+	int    ndiffn;                   /* 3 次・4 次の回折が届いた経路の数 */
 	int    ndiff_refl;               /* ndiff のうち鏡面反射を含むもの */
 } ga_recv_t;
 
@@ -267,7 +268,9 @@ typedef struct {
 	int        diffraction;
 	int        diffraction_gap;          /* 1 = 別々の障害物の間の 2 次回折も (既定 0。
 	                                      * acoustic.ga.diffraction_between_obstacles) */
-	int        diffraction_order;        /* 1 (既定) / 2 = 稜線 -> 稜線も (acoustic.ga.diffraction_order) */
+	int        diffraction_order;        /* 1 (既定) / 2 = 稜線 -> 稜線も / 3, 4 = 平行な稜線の鎖も (acoustic.ga.diffraction_order) */
+	int        diffraction_refl;         /* 3 次・4 次の 1 本の経路に含む鏡面反射の上限 (既定 2。
+	                                      * acoustic.ga.diffraction_reflections) */
 	ga_edge_t *edge;
 	int        nedge;
 	int        nedge_wall;               /* 室の壁の上にあり除いた稜線の数 */
@@ -388,6 +391,8 @@ int    ga_surf_contains(const ga_surf_t *s, const double X[3]);
  *                      別の障害物の平らな面での鏡面反射を各 0〜1 回含む経路も) を band[] へ置く */
 int ga_diffr_prepare(ga_t *g);
 int ga_diffraction(ga_t *g, int r, int si, double *band);
+/* ga_synth.c : 長さ g->fftn の FFT (表は setup 済み。スレッドから呼んでよい) */
+void ga_fft(const ga_t *g, double *re, double *im, int inverse);
 int ga_dif_threads(void);      /* 回折の積分に使うスレッド数の上限 (OpenMP なしなら 1) */
 int ga_rays(ga_t *g);
 

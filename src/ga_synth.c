@@ -100,7 +100,7 @@ static void fft_tables(ga_t *g)
 	}
 }
 
-static void fft_run(ga_t *g, double *re, double *im, int inverse)
+static void fft_run(const ga_t *g, double *re, double *im, int inverse)
 {
 	int n = g->fftn, i, j, len, half, step;
 	for (i = 0; i < n; i++) {
@@ -127,6 +127,11 @@ static void fft_run(ga_t *g, double *re, double *im, int inverse)
 			}
 		}
 	}
+}
+
+void ga_fft(const ga_t *g, double *re, double *im, int inverse)
+{
+	fft_run(g, re, im, inverse);
 }
 
 /* ── 決定的 ±1 系列 (32 bit 最大長 LFSR : x^32 + x^22 + x^2 + x + 1) ──
@@ -244,6 +249,7 @@ int ga_synth(ga_t *g)
 			g->recv[r].ndiff_refl = 0;
 			g->recv[r].ndiff2 = 0;
 			g->recv[r].ndiff_gap = 0;
+			g->recv[r].ndiffn = 0;
 			for (sidx = 0; sidx < g->nsrc; sidx++) {
 				int rc;
 				if (nudge) nudge_pair(g, r, sidx, save);
@@ -263,6 +269,10 @@ int ga_synth(ga_t *g)
 				ga_log(g, "point #%d: second-order diffraction across the gap "
 				       "between obstacles from %d path families", r + 1,
 				       g->recv[r].ndiff_gap);
+			if (g->diffraction && g->diffraction_order >= 3)
+				ga_log(g, "point #%d: diffraction of order 3%s along parallel edges "
+				       "from %d path families", r + 1,
+				       (g->diffraction_order >= 4) ? " and 4" : "", g->recv[r].ndiffn);
 		}
 		synth_tail(g, r, g->band);
 

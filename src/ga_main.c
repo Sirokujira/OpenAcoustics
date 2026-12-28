@@ -151,6 +151,7 @@ int main(int argc, char **argv)
 	}
 	ga.order    = GA_ORDER_DEFAULT;
 	ga.diffraction_order = 1;
+	ga.diffraction_refl = 2;
 	ga.nrays    = GA_RAYS_DEFAULT;
 	for (b = 0; b < GA_NBAND; b++)
 		ga.scatter[b] = GA_SCATTER_DEFAULT;

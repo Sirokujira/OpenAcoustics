@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 308 判定 (FDTD 116 + 幾何音響 192)。1 本のスクリプトが
+# 検証 : 解析解との比較 325 判定 (FDTD 116 + 幾何音響 209)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**308 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**325 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -70,7 +70,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 | `src/ga_trace.c` | 一般化鏡像法 (面集合・可視性判定) と光線追跡 (エコーグラム) |
 | `src/ga_shape.c` | 障害物の厳密形状 (全 13 shape の内外判定・直線との交差と法線・多面体の面) |
 | `src/ga_room.c` | 直方体でない室 (`acoustic.room.fill`): 埋め草を除いた容積・表面積 (多角形の切り落とし) |
-| `src/ga_diffr.c` | エッジ回折 (opt-in、1 次・2 次): 稜線の抽出と Biot–Tolstoy–Medwin の積分 |
+| `src/ga_diffr.c` | エッジ回折 (opt-in、1 次〜4 次): 稜線の抽出と Biot–Tolstoy–Medwin の積分 (3 次・4 次は周波数領域) |
 | `src/ga_synth.c` | 分数遅延の反射配置、バンド重み、自前 radix-2 FFT、RIR 合成 |
 | `src/ga_json.c` | metadata.json / metrics.json |
 
@@ -312,12 +312,13 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    (`ridge_shift` — z2 を固定して測ると、薄い衝立の裾がぎざぎざになり 4 kHz で
    ±2 dB 揺れる)。障害物が接している
    壁・別の障害物の面では稜線の間での反射も入れる (相手の稜線を鏡映 — 省くと床に立てた衝立で
-   像の寄与が途中で切れる)。面に沿う区間の可視性は、面から 10 um 浮かせて
+   像の寄与が途中で切れる)。面を下りて床で反射し**同じ**稜線へ
+   戻る経路 (k == k2) も数える。面に沿う区間の可視性は、面から 10 um 浮かせて
    全障害物で判定する (面の上に立つ別の障害物で遮るため)。番人は (O) の
    diffr2 — GTD の 2 重回折、連続性、相反性、床の鏡映、反射係数の 3 次式、
    上端と同じ高さの配置、面の上に立つ壁の遮蔽、床を突き抜けた衝立。
 14c. **別々の障害物の間の 2 次回折は `acoustic.ga.diffraction_between_obstacles`**
-   (既定 false — ビット一致。`diffraction_order` = 2 のときだけ効く。1 なら
+   (既定 false — ビット一致。`diffraction_order` >= 2 のときだけ効く。1 なら
    warning)。`dif_integrate_gap` は自由空間を渡るので 14b の 1/2 が**付かない**。
    e1 から見た Z2 の角は z2 だけ、e2 から見た Z1 の角は z1 だけの関数なので、
    ねじれの稜線では楔の定数を点ごとに作り直す。影・反射の境界の平面が相手の
@@ -327,6 +328,20 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    面どうしがつながる対は 14b の担当で、`gap_live` が両方向の条件で除く
    (片方向だけで判定すると相反性が崩れる)。面の延長をかすめる区間は 1/2。
    番人は (O) の gap — 平行・ねじれの GTD、連続性、相反性、床の鏡映、反射板の端。
+14d. **3 次・4 次は `acoustic.ga.diffraction_order` = 3 / 4** (既定 1。1・2 の結果は
+   変わらない)。**互いに平行な稜線の鎖だけ** (`chain_run`。
+   対象外の組の数は log に出す)。区間の重みは 14b
+   (面に沿う 1/2)・14c (かすめる 1/2) と同じで、周波数ごとに「直前の点と今の点」の
+   組を状態にして送る (N^3)。刻みの規則はどれも外すと数 dB 狂う :
+   (a) 影の境界に近い beta の山は eta の原始関数の差でマス平均する。マスは積分変数で
+   隙間も重なりも無く並べる (幅を両側の区間ぶん足すと数え過ぎる)。(b) 他より短い
+   区間 (薄い衝立の上面) は位置ではなく差 d = z_{j+1} − z_j で積分し、着いた位置へ
+   位相の傾きを戻してから 1 次補間で配る。(c) 中央の刻みはフレネル半径も解像する。
+   (d) スペクトルは 2 Hz から求める (低域を一定値で延ばすと発火前に漏れる)。
+   最短経路より 4 周期以上遅れる部分は省く。1 本の経路に含む鏡面反射は
+   `diffraction_reflections` 回まで (既定 2、省いた数を log に出す)、経路の数が
+   20000 を超えたら非零終了 (黙って省かない)。番人は (O) の diffr3 / diffr4 —
+   GTD の 3 重回折、半平面、床の鏡映、相反性、同じ高さ = 上下にずらした平均。
 
 ## 移植性の絶対規則 (OpenPEEC portability.md を踏襲 — MSVC で実際に踏んだもの)
 
@@ -374,7 +389,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
   FDTD 側は `acoustic.ga` を未知キーとして読み飛ばすので、1 つの `.ofdx` を
   両ソルバーで共有できる。**この性質を壊さないこと**。
 - 幾何音響で未対応のもの (2 方向に傾いた面・曲がった壁・三角形メッシュの室 (1 方向に傾いた
-  壁・天井は `acoustic.room.fill` で対応済み)・3 次以上の回折・障害物の面や
+  壁・天井は `acoustic.room.fill` で対応済み)・5 次以上の回折・平行でない稜線の 3 次以上の回折・障害物の面や
   壁での合わせて 2 回以上の反射を稜線の片側に含む回折・
   1 次を超える音源の指向性) は
   ReadMe の「幾何音響の制約」に書いてある。音源ごとのゲイン・遅延・指向性は
@@ -388,7 +403,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
   で対応済み (既定は剛体)。
   1 次エッジ回折は `acoustic.ga.diffraction` (opt-in) で対応済み (不変条件 14)。
   実装したら制約表からも消すこと。逆に、原理的に無理なもの (Schroeder
-  周波数より下) や、範囲外の回折 (3 次以上・障害物の面や壁での 2 回以上の
+  周波数より下) や、範囲外の回折 (5 次以上・平行でない稜線の 3 次以上・障害物の面や壁での 2 回以上の
   反射を含む経路・曲面の縁) を
   「対応した」と書かないこと。
 - 未実装を実装済みと偽らない: 対応できない入力 (複数 feed・非一様メッシュ・
