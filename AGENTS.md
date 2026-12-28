@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 305 判定 (FDTD 116 + 幾何音響 189)。1 本のスクリプトが
+# 検証 : 解析解との比較 308 判定 (FDTD 116 + 幾何音響 192)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**305 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**308 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -307,7 +307,10 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    波は面での反射を既に含み圧力が 2 倍 — 外すと GTD も連続性も合わない)。
    影の境界に近い方の端を必ず内側の積分に置く (入れ替えは相反性で厳密。
    外側だと山の移動ぶんの時間幅を見誤る)。1 マスの寄与は時間方向に台形で
-   配って隣とつなぐ (点で置くと高域が櫛状の雑音になる)。障害物が接している
+   配って隣とつなぐ (点で置くと高域が櫛状の雑音になる)。時間幅は、稜線の間隔が
+   外側の刻みより短い所では尾根 (相手の稜線の最も近い点) に沿って測る
+   (`ridge_shift` — z2 を固定して測ると、薄い衝立の裾がぎざぎざになり 4 kHz で
+   ±2 dB 揺れる)。障害物が接している
    壁・別の障害物の面では稜線の間での反射も入れる (相手の稜線を鏡映 — 省くと床に立てた衝立で
    像の寄与が途中で切れる)。面に沿う区間の可視性は、面から 10 um 浮かせて
    全障害物で判定する (面の上に立つ別の障害物で遮るため)。番人は (O) の
