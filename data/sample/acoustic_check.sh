@@ -2857,12 +2857,15 @@ if [ -s "$WORK/cv_ball/metadata.json" ]; then
 	chk "room mesh ball surface" "$(json_num "$WORK/cv_ball/metadata.json" surface_m2)" "${e#* }" 1e-6
 fi
 # 曲面を平らな面のまま渡すと像の候補が爆発する : image_order を下げて log と metadata に
-# 書く。"smooth" の付け忘れと、粗い smooth (隣との角度 > 10 度) にも warning
+# 書く。"smooth" の付け忘れと、粗い smooth (隣との角度 > 10 度) にも warning。ちょうど
+# 10 度ごとに割った曲面には、丸めで超えても warning を出さない
 if ball_run cv_flat "$(ball_mesh 0 0 0 10 36 72 '"role": 1, "alpha": [0.1]|"role": 4, "alpha": [0.1]')" '"image_order": 3, "rays": 100' &&
-   ball_run cv_coarse "$(ball_mesh 0 0 0 10 12 24 '"role": 1, "smooth": true|"role": 4, "smooth": true')" '"rays": 100'; then
+   ball_run cv_coarse "$(ball_mesh 0 0 0 10 12 24 '"role": 1, "smooth": true|"role": 4, "smooth": true')" '"rays": 100' &&
+   ball_run cv_ten "$(ball_mesh 0 0 0 10 18 36 '"role": 1, "smooth": true|"role": 4, "smooth": true')" '"rays": 100'; then
 	a=$(json_num "$WORK/cv_flat/metadata.json" image_order); b=$(json_num "$WORK/cv_flat/metadata.json" image_order_requested)
 	if [ "$a" -lt 3 ] && [ "$b" = 3 ] && grep -q "warning.*image_order" "$WORK/cv_flat/solver.log" &&
-	   grep -q 'warning.*"smooth": true' "$WORK/cv_flat/solver.log" && grep -q "warning.*too coarse" "$WORK/cv_coarse/solver.log"; then
+	   grep -q 'warning.*"smooth": true' "$WORK/cv_flat/solver.log" && grep -q "warning.*too coarse" "$WORK/cv_coarse/solver.log" &&
+	   ! grep -q "too coarse" "$WORK/cv_ten/solver.log"; then
 		say_ok "room mesh warnings" " (image_order $b -> $a、smooth の付け忘れ、粗い曲面)"
 	else
 		say_ng "room mesh warnings" " (image_order $b -> $a)"

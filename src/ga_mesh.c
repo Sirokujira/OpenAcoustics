@@ -32,6 +32,7 @@
 #define GA_MESH_SIDE    2e-6    /* 面の表と裏を調べる点を面から離す距離 [m] */
 #define GA_MESH_AMIN    1e-12   /* これより小さい三角形は音の計算に使わない [m^2] */
 #define GA_MESH_COARSE  10.0    /* smooth の隣り合う面の角度がこれを超えたら警告 [度] */
+#define GA_MESH_COARSE_TOL 0.05 /* その余裕 : ちょうど 10 度の面が丸めで超える分 [度] */
 #define GA_MESH_CREASE  30.0    /* これを超える折れ目は smooth でも角のまま [度] */
 #define GA_MESH_FACET   15.0    /* smooth でない部位が曲面らしいかを見る角度 [度] */
 
@@ -1068,7 +1069,7 @@ int ga_mesh_prepare(ga_t *g)
 		if (q->smooth && q->ncrease > 0)
 			ga_log(g, "room mesh: part #%d: %d edge(s) bend by more than %g degrees and "
 			       "stay sharp", i + 1, q->ncrease, GA_MESH_CREASE);
-		if (q->smooth && q->maxbend > GA_MESH_COARSE)
+		if (q->smooth && q->maxbend > GA_MESH_COARSE + GA_MESH_COARSE_TOL)
 			ga_log(g, "warning: room mesh part #%d%s%s: neighbouring triangles of this "
 			       "curved surface differ by up to %.3g degrees — too coarse for a correct "
 			       "reflection level (use %g degrees or less)", i + 1,
