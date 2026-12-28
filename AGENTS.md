@@ -419,3 +419,5 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 で実行し、**2 本のソルバーを 1 回で判定する**。Linux はホール規模の E2E
 スモークを両ソルバーで実行。タグ `v*` push で Release に**両方の**バイナリを
 添付する (`ofdx_acoustic-<os>-<arch>` の 1 アーカイブにまとめる)。
+同じブランチ / PR に新しい push があると、古いコミットの実行は自動で止まる
+(`concurrency`。main とタグは止めない)。古いコミットの cancelled は失敗ではない。
