@@ -2269,8 +2269,10 @@ fi
 if d2_run ga_dh_refl0 ga_diffr_high_floor '/# side/d' 's/"diffraction_reflections": 5/"diffraction_reflections": 0/' &&
    grep -q ": 2 edge paths to integrate; 22 paths with more than 0 specular" "$WORK/ga_dh_refl0/solver.log" &&
    ! d2_run ga_dh_refl6 ga_diffr_high_floor 's/x/x/' 's/"diffraction_reflections": 5/"diffraction_reflections": 6/' &&
-   grep -q "diffraction_reflections = 6 is out of range" "$WORK/ga_dh_refl6/stderr.log"; then
-	say_ok "diffr4 reflection limit" " (省いた数を log に出す、6 は拒否)"
+   grep -q "diffraction_reflections = 6 is out of range" "$WORK/ga_dh_refl6/stderr.log" &&
+   ! d2_run ga_dh_many ga_diffr_high_floor 's/ 0\.0 20\.0 10\.0 1/ 4.0 13.0 10.0 1/' 's/1, 1, 1, 1, 1, 1/0, 0, 0, 0, 0, 0/' &&
+   grep -q "needs more than 20000 edge paths" "$WORK/ga_dh_many/stderr.log"; then
+	say_ok "diffr4 reflection limit" " (省いた数を log に出す、6 と 20000 経路超は拒否)"
 else
 	say_ng "diffr4 reflection limit"
 fi

@@ -2306,19 +2306,22 @@ static int chains(ga_t *g, int ri, int si, double *band, dif_task_t *task,
 	dif_end_t *tab = (dif_end_t *)malloc(2 * ne * g->nedge * sizeof(dif_end_t));
 	int *cnt = (int *)malloc(2 * (size_t)g->nedge * sizeof(int));
 	ga_hop_t *hop = NULL;
+	int *st = (int *)calloc((size_t)g->nedge + 1, sizeof(int)); /* 稜線 i から出る区間の先頭 */
 	int nhop = 0, cap = 0, i, j, mid, n, pass, rc = 0, nt = 0;
 	double total = 0.0, skip = 0.0; /* 多いと 32 bit に収まらない */
-	if (!tab || !cnt) {
+	if (!tab || !cnt || !st) {
 		ga_err(g, "out of memory (diffraction chains)");
 		free(tab);
 		free(cnt);
+		free(st);
 		return 1;
 	}
 	for (i = 0; i < g->nedge; i++) {        /* 稜線ごとに、照らす音源側・受音点側の端 */
 		cnt[2 * i] = seen_ends(g, &g->edge[i], as, nas, tab + 2 * i * ne);
 		cnt[2 * i + 1] = seen_ends(g, &g->edge[i], ar, nar, tab + (2 * i + 1) * ne);
 	}
-	for (i = 0; i < g->nedge; i++)
+	for (i = 0; i < g->nedge; i++) {
+		st[i] = nhop;
 		for (j = 0; j < g->nedge; j++)
 			for (mid = -1; mid < g->nsurf; mid++) {
 				ga_hop_t h;
@@ -2332,23 +2335,25 @@ static int chains(ga_t *g, int ri, int si, double *band, dif_task_t *task,
 						free(hop);
 						free(tab);
 						free(cnt);
+						free(st);
 						return 1;
 					}
 					hop = q;
 				}
 				hop[nhop++] = h;
 			}
+	}
+	st[g->nedge] = nhop;
 	for (pass = 0; pass < 2 && !rc; pass++) {       /* 1 回目は数えるだけ */
 		for (n = 3; n <= g->diffraction_order && !rc; n++) {
-			int c[3], lv = 0;
+			int c[3], lv = 0;       /* 次の区間は、直前の区間が着いた稜線から出るものだけ */
 			c[0] = -1;
 			while (lv >= 0 && !rc) {        /* 区間の並びを深さ優先で */
 				const dif_end_t *sv, *rv;
 				int ns, nr, a, b, nm;
-				for (c[lv]++; c[lv] < nhop; c[lv]++)
-					if (lv == 0 || hop[c[lv]].i == hop[c[lv - 1]].j) break;
-				if (c[lv] >= nhop) { lv--; continue; }
-				if (lv < n - 2) { c[++lv] = -1; continue; }
+				if (total > GA_CH_PATHS) break;         /* 上限を超えたら数え続けない */
+				if (++c[lv] >= (lv ? st[hop[c[lv - 1]].j + 1] : nhop)) { lv--; continue; }
+				if (lv < n - 2) { c[lv + 1] = st[hop[c[lv]].j] - 1; lv++; continue; }
 				ns = cnt[2 * hop[c[0]].i];
 				nr = cnt[2 * hop[c[lv]].j + 1];
 				sv = tab + 2 * hop[c[0]].i * ne;
@@ -2373,16 +2378,16 @@ static int chains(ga_t *g, int ri, int si, double *band, dif_task_t *task,
 					}
 			}
 		}
-		if (pass == 0)
+		if (pass == 0 && total <= GA_CH_PATHS)
 			ga_log(g, "point #%d: diffraction of order 3%s: %.0f edge paths to "
 			       "integrate; %.0f paths with more than %d specular reflections left "
 			       "out (acoustic.ga.diffraction_reflections)", ri + 1,
 			       (g->diffraction_order >= 4) ? " and 4" : "", total, skip,
 			       g->diffraction_refl);
 		if (pass == 0 && total > GA_CH_PATHS) {
-			ga_err(g, "acoustic.ga.diffraction_order = %d needs %.0f edge paths per "
-			       "source and receiver (limit %d); use a lower order, "
-			       "a smaller diffraction_reflections or fewer obstacles", g->diffraction_order, total, GA_CH_PATHS);
+			ga_err(g, "acoustic.ga.diffraction_order = %d needs more than %d edge "
+			       "paths per source and receiver; use a lower order, "
+			       "a smaller diffraction_reflections or fewer obstacles", g->diffraction_order, GA_CH_PATHS);
 			rc = 1;
 		}
 	}
@@ -2390,10 +2395,11 @@ static int chains(ga_t *g, int ri, int si, double *band, dif_task_t *task,
 	free(hop);
 	free(tab);
 	free(cnt);
+	free(st);
 	return rc;
 }
 
-/* 音源 si -> 受音点 ri の回折 (1 次、diffraction_order = 2 なら 2 次も。
+/* 音源 si -> 受音点 ri の回折 (1 次、diffraction_order に応じて 2〜4 次も。
  * 反射を含む経路も) を band[] へ置く */
 int ga_diffraction(ga_t *g, int ri, int si, double *band)
 {
@@ -2416,6 +2422,8 @@ int ga_diffraction(ga_t *g, int ri, int si, double *band)
 	as = buf; ar = as + g->nsurf + 1; sv = ar + g->nsurf + 1; rv = sv + g->nsurf + 1;
 	nas = make_ends(g, S, as);
 	nar = make_ends(g, R, ar);
+	if (g->diffraction_order >= 3)  /* 経路の数の上限を先に判定する (2 次の計算は長い) */
+		rc = chains(g, ri, si, band, task, as, nas, ar, nar);
 	for (k = 0; k < g->nedge && !rc; k++) {
 		const ga_edge_t *e = &g->edge[k];
 		ns = live_ends(g, e, as, nas, sv);
@@ -2484,8 +2492,6 @@ int ga_diffraction(ga_t *g, int ri, int si, double *band)
 		}
 	}
 	if (!rc && nt > 0) rc = tasks_flush(g, NULL, ri, si, band, task, nt);
-	if (!rc && g->diffraction_order >= 3)
-		rc = chains(g, ri, si, band, task, as, nas, ar, nar);
 	free(buf);
 	free(task);
 	return rc;
