@@ -2215,7 +2215,9 @@ ga_run ga_diffr_high ga_diffr_high.ofd ga_diffr_high.ofdx && {
 	done
 	if d2_run ga_dh_two ga_diffr_high 's/x/x/' 's/"diffraction_order": 3/"diffraction_order": 2/' &&
 	   grep -q "warning: point #1 received no energy" "$WORK/ga_dh_two/solver.log" &&
+	   ! grep -q -e "paths are not included" -e "not parallel" "$WORK/ga_dh_two/solver.log" &&
 	   grep -q '"diffraction_order": 3,' "$d/metadata.json" &&
+	   grep -q "0 of 6 edge pairs are not parallel" "$d/solver.log" &&
 	   grep -q "order 3 along parallel edges from 1 path" "$d/solver.log"; then
 		say_ok "diffr3 opt-in / log" " (2 次までは無音、3 次は 1 経路)"
 	else
@@ -2283,12 +2285,16 @@ if eq_run ga_dh_eq 12.5 && eq_run ga_dh_eqp 12.501 && eq_run ga_dh_eqm 12.499; t
 else
 	say_ng "diffr4 equal heights" " (solver failed)"
 fi
-# 反射回数の上限 : 省いた経路の数を log に出し、範囲外の値は非零終了
+# 反射回数の上限 : 省いた経路の数を log に出し、範囲外の値は非零終了。
+# 幅の限られた衝立 2 枚は、床に接する 4 本を除いて 1 枚に 8 本 (上端 4、縦 4)。
+# 全 16 本の組は 120、平行な組は x・y 方向が各 C(4,2) = 6、縦が C(8,2) = 28 の計 40
+# なので、3 次以上の対象外は 80 組。経路の数は上限を超えるので非零終了
 if d2_run ga_dh_refl0 ga_diffr_high_floor '/# side/d' 's/"diffraction_reflections": 5/"diffraction_reflections": 0/' &&
    grep -q ": 2 edge paths to integrate; 22 paths with more than 0 specular" "$WORK/ga_dh_refl0/solver.log" &&
    ! d2_run ga_dh_refl6 ga_diffr_high_floor 's/x/x/' 's/"diffraction_reflections": 5/"diffraction_reflections": 6/' &&
    grep -q "diffraction_reflections = 6 is out of range" "$WORK/ga_dh_refl6/stderr.log" &&
    ! d2_run ga_dh_many ga_diffr_high_floor 's/ 0\.0 20\.0 10\.0 1/ 4.0 13.0 10.0 1/' 's/1, 1, 1, 1, 1, 1/0, 0, 0, 0, 0, 0/' &&
+   grep -q "80 of 120 edge pairs are not parallel" "$WORK/ga_dh_many/solver.log" &&
    grep -q "needs more than 20000 edge paths" "$WORK/ga_dh_many/stderr.log"; then
 	say_ok "diffr4 reflection limit" " (省いた数を log に出す、6 と 20000 経路超は拒否)"
 else

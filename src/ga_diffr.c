@@ -139,6 +139,14 @@ static int edge_clip(const ga_t *g, double p0[3], double p1[3])
 	return 1;
 }
 
+/* 2 本の稜線が平行か。3 次・4 次の回折は平行な稜線の鎖だけを扱う */
+static int edge_parallel(const ga_edge_t *e1, const ga_edge_t *e2)
+{
+	double c[3];
+	cross3(e1->e, e2->e, c);
+	return dot3(c, c) <= 1e-18;
+}
+
 /* 稜線 1 本を登録する。nA = 面 A の外向き法線、tA = 稜線から面 A の内側へ
  * 向かう面内の単位ベクトル、psi = 2 面の外向き法線のなす角 (流体側の角は
  * pi + psi)。 */
@@ -290,6 +298,15 @@ int ga_diffr_prepare(ga_t *g)
 		else
 			ga_log(g, "diffraction: second order between different obstacles is not "
 			       "included (set acoustic.ga.diffraction_between_obstacles = true)");
+		if (g->diffraction_order >= 3) {        /* 3 次以上の対象にならない組の数 */
+			double skew = 0.0;
+			int i1, i2;
+			for (i1 = 0; i1 < g->nedge; i1++)
+				for (i2 = i1 + 1; i2 < g->nedge; i2++)
+					if (!edge_parallel(&g->edge[i1], &g->edge[i2])) skew += 1.0;
+			ga_log(g, "diffraction: %.0f of %.0f edge pairs are not parallel and "
+			       "stay at second order", skew, 0.5 * g->nedge * (g->nedge - 1.0));
+		}
 	}
 	else {
 		ga_log(g, "diffraction: edge-edge (second-order) paths are not included "
@@ -1483,11 +1500,10 @@ static int hop_set(const ga_t *g, int i, int j, int mid, ga_hop_t *h)
 	const ga_edge_t *e1 = &g->edge[i], *e2 = &g->edge[j];
 	ga_edge_t em = *e2;
 	dif_line_t o1, o2;
-	double c[3], ta, tb;
+	double ta, tb;
 	int k;
 
-	cross3(e1->e, e2->e, c);
-	if (dot3(c, c) > 1e-18) return 0;              /* 平行でない */
+	if (!edge_parallel(e1, e2)) return 0;
 	if (mid >= 0) {
 		const ga_surf_t *s = &g->surf[mid];
 		double na = (s->axis >= 0) ? e1->e[s->axis] : dot3(e1->e, s->n);
