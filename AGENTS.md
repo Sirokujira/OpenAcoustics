@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 307 判定 (FDTD 115 + 幾何音響 192)。1 本のスクリプトが
+# 検証 : 解析解との比較 308 判定 (FDTD 116 + 幾何音響 192)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**307 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**308 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -180,6 +180,11 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    a < 1 で aim が無い / 0 ベクトル、未知の名前、範囲外は非零終了。
    無指向 (キー省略・omni・全バンド 1) は双極子の経路に入らず、従来と
    rir.wav がビット一致する。
+
+10b. **時間軸**: `rir.wav` の標本 n の時刻は (n + 1.5)/fs (記録の添字で 1、
+   湧き出しを足す位置で 1/2)。metadata の `source.first_sample_time_s` が
+   それで、GUI のハイブリッド合成が時刻合わせに使う。更新・注入・記録の順序を
+   変えたらこの値も変わる。番人は (s) の到達時刻 (±0.1 標本)。
 
 11. **直方体でない室は `acoustic.room.fill[]`** (opt-in、両ソルバー対称。契約は
    OpenFDTD-X の ADR-0017)。直方体の余りを埋める障害物 (shape 1, 31〜33) に

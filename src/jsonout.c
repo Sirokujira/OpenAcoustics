@@ -85,7 +85,14 @@ int ac_write_metadata(ac_t *ac)
 	fprintf(fp, "    \"type\": \"gaussian_derivative_soft\",\n");
 	fprintf(fp, "    \"fmax_hz\": %.10g,\n", ac->fmax);
 	fprintf(fp, "    \"sigma_s\": %.10g,\n", ac->sigma);
-	fprintf(fp, "    \"t0_s\": %.10g\n", ac->t0);
+	fprintf(fp, "    \"t0_s\": %.10g,\n", ac->t0);
+	/* rir.wav の最初の標本の時刻 (追加キー)。この時間軸では、直接音の
+	 * 波形が s'(t - r/c) にちょうど一致する (s は t0 だけ遅れたパルス) :
+	 *   1 : 標本 n は n+1 回目の更新の後の圧力 (添字が 1 つ進んでいる)
+	 *   1/2 : p の差分 p(n+1) - p(n) は中間時刻の湧き出しで進むのに、
+	 *         足しているのは s((n+1) dt)
+	 * 番人は検証 (s) の到達時刻の判定。 */
+	fprintf(fp, "    \"first_sample_time_s\": %.10g\n", 1.5 * ac->dt);
 	fprintf(fp, "  },\n");
 	/* 複数音源の契約 (ADR-0010) : source は feed #1 のまま (互換)、使用した
 	 * 全音源はスナップ後のセル中心で sources に列挙する。
