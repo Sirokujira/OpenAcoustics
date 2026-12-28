@@ -258,7 +258,7 @@ typedef struct {
 	double  sdelay;    /* 音源の発火時刻 [s] (到達は sdelay + r/c) */
 	long    nodes;
 	int     truncated;
-	double *seen;      /* 重複除去 : 1 像あたり x, y, z, depth の 4 要素 */
+	double *seen;      /* 重複除去 : 1 像あたり x, y, z, depth, 状態 の 5 要素 */
 	int     nseen, cseen;
 	int     oom;
 } imgctx_t;
@@ -268,31 +268,38 @@ typedef struct {
  * 典型で、例えば (y+ のあと z+) と (z+ のあと y+) が同じ 1 本の経路を表す。
  * 経路としては 1 本なので、最初に見つけたものだけを採用する。
  * (この重複除去が無いと、対称配置で像が二重計上されるか、逆に稜線判定で
- *  両方とも落ちて像が欠ける。直方体では像の位置と次数が経路を一意に決める。) */
-static int img_seen(imgctx_t *c, const double I[3], int depth)
+ *  両方とも落ちて像が欠ける。直方体では像の位置と次数が経路を一意に決める。)
+ *
+ * 戻り値は像の記録 e (e[4] = 0 初めて / 1 採用済み / -1 遮られた)。遮られた並びは
+ * 採用済みにしない : 障害物の面が壁に重なっていると、壁 -> 障害物の裏面 -> 壁 と
+ * 同じ点で反射する (障害物に遮られる) 並びが、別の実在する経路と同じ位置の像に
+ * なることがあり、先に見つけた方で判断すると実在する像を落とす。 */
+static double *img_seen(imgctx_t *c, const double I[3], int depth)
 {
+	double *e;
 	int i;
 	for (i = 0; i < c->nseen; i++) {
-		const double *e = c->seen + 4 * i;
+		e = c->seen + 5 * i;
 		if ((int)e[3] == depth &&
 		    fabs(e[0] - I[0]) < 1e-9 &&
 		    fabs(e[1] - I[1]) < 1e-9 &&
 		    fabs(e[2] - I[2]) < 1e-9)
-			return 1;
+			return e;
 	}
 	if (c->nseen >= c->cseen) {
 		int cap = c->cseen ? c->cseen * 2 : 256;
-		double *p = (double *)realloc(c->seen, (size_t)cap * 4 * sizeof(double));
-		if (!p) { c->oom = 1; return 1; }   /* 確保できなければ以降は数えない */
+		double *p = (double *)realloc(c->seen, (size_t)cap * 5 * sizeof(double));
+		if (!p) { c->oom = 1; return NULL; }   /* 確保できなければ以降は数えない */
 		c->seen = p;
 		c->cseen = cap;
 	}
-	c->seen[4 * c->nseen + 0] = I[0];
-	c->seen[4 * c->nseen + 1] = I[1];
-	c->seen[4 * c->nseen + 2] = I[2];
-	c->seen[4 * c->nseen + 3] = (double)depth;
-	c->nseen++;
-	return 0;
+	e = c->seen + 5 * c->nseen++;
+	e[0] = I[0];
+	e[1] = I[1];
+	e[2] = I[2];
+	e[3] = (double)depth;
+	e[4] = 0.0;
+	return e;
 }
 
 /* 深さ depth の像 (chain[depth]) が受音点から見えるかを判定し、見えるなら
@@ -303,7 +310,7 @@ static void img_visit(imgctx_t *c, double chain[][3], const int *seq, int depth)
 	ga_t *g = c->g;
 	ga_recv_t *rv = &g->recv[c->ri];
 	const double *I = chain[depth];
-	double u[3], r, amp[GA_NBAND], gain, ct[GA_ORDER_MAX];
+	double u[3], r, amp[GA_NBAND], gain, ct[GA_ORDER_MAX], *seen;
 	double pts[GA_ORDER_MAX + 2][3];
 	int i, k, b, general = 0;
 
@@ -364,15 +371,19 @@ static void img_visit(imgctx_t *c, double chain[][3], const int *seq, int depth)
 	pts[depth + 1][1] = c->src[1];
 	pts[depth + 1][2] = c->src[2];
 
-	if (img_seen(c, I, depth)) return;   /* 別の面の並びで到達済みの同一経路 */
+	seen = img_seen(c, I, depth);
+	if (!seen || seen[4] > 0.0) return;   /* 別の面の並びで到達済みの同一経路 */
 
 	/* 遮蔽 : 復元した折れ線の全区間 */
 	for (i = 0; i <= depth; i++) {
 		if (any_obstacle_hits(g, pts[i], pts[i + 1])) {
-			rv->nblocked++;
+			if (seen[4] == 0.0) rv->nblocked++;
+			seen[4] = -1.0;
 			return;
 		}
 	}
+	if (seen[4] < 0.0) rv->nblocked--;       /* 遮られた並びと同じ像が、実は見えていた */
+	seen[4] = 1.0;
 
 	/* 振幅 : 音源ゲイン・距離減衰・面ごとの反射係数と散乱・空気吸収。
 	 * 散乱の sqrt(1-s_b) はバンド一様な面では gain へ (従来とビット等価)、
