@@ -1446,8 +1446,8 @@ int ac_run(ac_t *ac)
 			}
 		}
 
-		/* ── 受音点記録 (サンプル n の時刻は (n+1)·dt — 1 サンプル未満の
-		 * オフセットで、パルス幅 σ ≫ dt に対して無視できる) ── */
+		/* ── 受音点記録。サンプル n の時刻は (n + 1.5)·dt とみなす (metadata の
+		 * source.first_sample_time_s — 理由は jsonout.c) ── */
 		for (r = 0; r < ac->nrecv; r++)
 			ac->rec[(size_t)r * ac->nsteps + n] =
 				p[((size_t)ac->recv[r].kc * ny + ac->recv[r].jc) * nx
