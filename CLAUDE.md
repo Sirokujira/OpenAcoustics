@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 373 判定 (FDTD 129 + 幾何音響 232 + 両方 12)。1 本のスクリプトが
+# 検証 : 解析解との比較 395 判定 (FDTD 129 + 幾何音響 254 + 両方 12)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**373 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**395 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -366,8 +366,19 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    ±15 % 揺れる)。像の重複除去 (`img_seen`) は「遮られた並び」と「見えた並び」を
    分ける (遮られた並びが先に来たときに、実在する像を落とさないため — 埋め草の
    L 字の室でも起きた)。凸な室では壁による遮蔽の判定を省く (`is_convex`)。像の
-   候補が 5000 万を超えたら `image_order` を下げ、log と metadata に書く。室の
-   メッシュ自身の稜線では回折しない (したと書かない)。番人は (R)。
+   候補が 5000 万を超えたら `image_order` を下げ、log と metadata に書く。番人は (R)。
+15b. **室のメッシュの稜線の回折は `acoustic.ga.diffraction_room_edges`** (既定
+   false — ビット一致。false のときは回折したと書かない)。対象は室の側の角が
+   180 度を超える辺だけ (`ga_mesh_ridges`)。凹んだ角のうち 180 度 / 整数でない
+   ものは数だけ log に出す。積分の核は 14〜14d と同じで、室の稜線 (`geom` = -1)
+   では「同じ障害物か」の代わりに「1 つの平らな面に沿ってつながるか」
+   (`room_joined`) を使う。その区間が面の切れ目 (同じ平面に載る別の稜線) を渡る点
+   だけが 14c の担当で、`face_broken` が点ごとに分ける (二重計上しない)。凸な
+   障害物と違い、自分の室の壁も経路を遮るので、遮蔽は必ずメッシュ全体で調べる。
+   座標の丸めへの備え (外すと、傾けた室で 1〜4 dB 狂う) : 角の判定は距離の許容
+   `tol`、平行に近い稜線は向きをそろえる、鎖の節で影・反射の境界に丸めの幅で載る
+   項は 0 (`atol`)、位置のずらしは 0.1 mm。番人は (R) の room edge — GTD、連続性、
+   相反性、同じ形の障害物との一致 (傾けて丸めた室・斜めの面)。
 
 ## 移植性の絶対規則 (OpenPEEC portability.md を踏襲 — MSVC で実際に踏んだもの)
 
@@ -414,7 +425,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 - 幾何音響の拡張は `.ofdx` の `acoustic.ga` に足す (未知キー無視を保つ)。
   FDTD 側は `acoustic.ga` を未知キーとして読み飛ばすので、1 つの `.ofdx` を
   両ソルバーで共有できる。**この性質を壊さないこと**。
-- 幾何音響で未対応のもの (室のメッシュ自身の稜線での回折・閉じていない形や厚さ 0 の板の室
+- 幾何音響で未対応のもの (室のメッシュの凹んだ角 (180 度 / 整数でないもの) での回折・閉じていない形や厚さ 0 の板の室
   (直方体でない室は `acoustic.room.fill` と `acoustic.room.mesh` で対応済み)・5 次以上の回折・平行でない稜線の 3 次以上の回折・障害物の面や
   壁での合わせて 2 回以上の反射を稜線の片側に含む回折・
   1 次を超える音源の指向性) は

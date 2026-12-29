@@ -196,14 +196,17 @@ static void nudge_pair(ga_t *g, int r, int sidx, double *save)
 {
 	double *sp = g->feedpos + 3 * sidx;
 	double q[3];
+	/* 室の稜線の回折では、メッシュの面の平面のずれの許容 (10 um、遮蔽の判定は 20 um)
+	 * より大きくずらす */
+	const double u = (g->mesh && g->diffraction_room) ? 1.0e-4 : 1.0e-5;
 	int i, first = 1;                      /* 1 = 音源の方が座標の順で先 */
 
 	q[0] = g->recv[r].x; q[1] = g->recv[r].y; q[2] = g->recv[r].z;
 	for (i = 0; i < 3; i++) { save[i] = sp[i]; save[3 + i] = q[i]; }
 	for (i = 0; i < 3; i++)
 		if (sp[i] != q[i]) { first = sp[i] < q[i]; break; }
-	nudge_point(g, first ? 1.0e-5 : 0.6e-5, sp);
-	nudge_point(g, first ? 0.6e-5 : 1.0e-5, q);
+	nudge_point(g, first ? u : 0.6 * u, sp);
+	nudge_point(g, first ? 0.6 * u : u, q);
 	g->recv[r].x = q[0]; g->recv[r].y = q[1]; g->recv[r].z = q[2];
 }
 

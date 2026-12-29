@@ -93,6 +93,7 @@ void ga_free(ga_t *g)
 	free(g->twi);  g->twi  = NULL;
 	free(g->brev); g->brev = NULL;
 	free(g->edge); g->edge = NULL;
+	free(g->edge_co); g->edge_co = NULL;
 	free(g->dif);  g->dif  = NULL;
 	ga_mesh_free(g);
 }

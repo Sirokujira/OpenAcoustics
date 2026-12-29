@@ -177,6 +177,7 @@ typedef struct ga_mesh {
 	int        *gstart, *gtri;    /* 組 k の三角形 = gtri[gstart[k] .. gstart[k+1]-1] */
 	double     *gbox;             /* 組の外接箱 (6 * ngrp) */
 	int        *surf;             /* 三角形 -> surf[] の添字 */
+	int        *nb;               /* 三角形の辺 (3 * nt) の向こうの三角形 (-1 = 1 枚に決まらない) */
 	int         order_req;        /* 下げる前の image_order (0 = 下げていない) */
 	long        nlost;            /* 面を見つけられずに失ったレイの数 */
 } ga_mesh_t;
@@ -233,8 +234,19 @@ typedef struct {
 	double p0[3], e[3], len;  /* 始点・単位方向・長さ */
 	double nA[3], tA[3];
 	double thw, nu;
-	int    geom;              /* 障害物番号 (0 起点) */
+	int    geom;              /* 障害物番号 (0 起点)、-1 = メッシュの室の稜線 */
+	double tol;               /* 同じ平面とみなすずれ [m] (室の稜線だけ。障害物は 0) */
+	int    co[2], nco[2];     /* 室の稜線 : 面 A・B の平面に載る他の稜線 = edge_co[co .. co+nco-1] */
 } ga_edge_t;
+
+/* メッシュの室の、室の側の角が 180 度を超える辺 (ga_mesh_ridges)。面 A は p0 -> p1 を
+ * 室の側から見て反時計回りに通る */
+typedef struct {
+	double p0[3], p1[3];
+	double nA[3], nB[3];      /* 2 面の法線 (室の側) */
+	int    a, b;              /* 頂点の番号 */
+	int    gA, gB;            /* 平らな面の組 (-1 = smooth の部位) */
+} ga_ridge_t;
 
 typedef struct {
 	char   name[GA_NAME_MAX];        /* .ofd point 行末の "# 名前" (空可) */
@@ -328,8 +340,12 @@ typedef struct {
 	int        diffraction_order;        /* 1 (既定) / 2 = 稜線 -> 稜線も / 3, 4 = 平行な稜線の鎖も (acoustic.ga.diffraction_order) */
 	int        diffraction_refl;         /* 3 次・4 次の 1 本の経路に含む鏡面反射の上限 (既定 2。
 	                                      * acoustic.ga.diffraction_reflections) */
+	int        diffraction_room;         /* 1 = メッシュの室の稜線でも回折する (既定 0。
+	                                      * acoustic.ga.diffraction_room_edges) */
 	ga_edge_t *edge;
 	int        nedge;
+	int        nedge_room;               /* そのうち室の稜線 (edge[] の末尾) */
+	int       *edge_co;                  /* 室の稜線ごとの、同じ平面に載る稜線の番号 */
 	int        nedge_wall;               /* 室の壁の上にあり除いた稜線の数 */
 	double    *dif;                      /* 広帯域の作業列 (スレッドごとに nsamples) */
 	double rsphere_user;                 /* > 0 なら検出球半径を強制 */
@@ -417,7 +433,10 @@ int ga_room_measure(ga_t *g, double swall[GA_NWALL]);
  *   ga_mesh_inside   : 点が室の中か
  *   ga_mesh_contains : 平面の上の点が反射面の組 grp の中か (辺を含む)
  *   ga_mesh_distance : 点から最も近い面までの距離
- *   ga_mesh_clip     : 線分のうち室の中にあって壁に載っていない区間 (回折の稜線用) */
+ *   ga_mesh_clip     : 線分のうち室の中にあって壁に載っていない区間 (回折の稜線用)
+ *   ga_mesh_ridges   : 室の側の角が 180 度を超える辺 (L 字の角・張り出しの縁)。1 = メモリ不足。
+ *                      nodd = 回折するのに対象にしない凹んだ角 (180 度 / 整数でないもの)、
+ *                      nbad = 3 枚以上の面が集まる・面積 0 の三角形に接する辺 の数 */
 int    ga_mesh_prepare(ga_t *g);
 int    ga_mesh_hit(const ga_mesh_t *m, const double p[3], const double d[3],
                    double *t, double fn[3], double hn[3]);
@@ -427,6 +446,7 @@ int    ga_mesh_contains(const ga_mesh_t *m, int grp, const double X[3]);
 double ga_mesh_distance(const ga_mesh_t *m, const double p[3]);
 int    ga_mesh_clip(const ga_mesh_t *m, const double p0[3], const double p1[3], double eps,
                     double *out, int cap, int *nwall);
+int    ga_mesh_ridges(const ga_mesh_t *m, ga_ridge_t **out, int *n, int *nodd, int *nbad);
 void   ga_mesh_free(ga_t *g);
 
 /* ga_trace.c : 鏡像法 (早期反射) と光線追跡 (後期残響)
