@@ -162,6 +162,31 @@ int ac_write_metadata(ac_t *ac)
 			}
 		fprintf(fp, "],\n");
 	}
+	if (ac->mesh) {            /* 三角形メッシュの室 (追加キー)。容積・表面積は厳密 */
+		const ac_mesh_t *m = ac->mesh;
+		int n;
+		fprintf(fp, "  \"room\": { \"volume_m3\": %.10g, \"surface_m2\": %.10g },\n",
+		        m->vol, m->stot);
+		fprintf(fp, "  \"room_mesh\": { \"triangles\": %d, \"volume_m3\": %.10g, "
+		        "\"surface_m2\": %.10g, \"grid_volume_m3\": %.10g, "
+		        "\"thin_wall_faces\": %ld, \"parts\": [\n", m->nt, m->vol, m->stot,
+		        m->gvol, m->nthin);
+		for (n = 0; n < m->np; n++) {
+			const ac_mpart_t *q = &m->pt[n];
+			fprintf(fp, "    { \"name\": ");
+			jput_str(fp, q->name);
+			fprintf(fp, ", \"role\": %d, \"smooth\": %s, \"triangles\": %d, "
+			        "\"area_m2\": %.10g, \"boundary_alpha\": %.10g, "
+			        "\"boundary_zeta\": %.10g, \"impedance_faces\": %ld", q->role,
+			        q->smooth ? "true" : "false", q->nt, q->area, q->alpha, q->zeta, q->nface);
+			if (ac->fd_imp) {
+				fprintf(fp, ", \"fd_impedance\": ");
+				fd_json(fp, &q->fd);
+			}
+			fprintf(fp, " }%s\n", (n + 1 < m->np) ? "," : "");
+		}
+		fprintf(fp, "  ] },\n");
+	}
 	/* 角度依存吸音 (opt-in) — 追加キーのみ。boundary_zeta は境界に実際に
 	 * 使った規格化インピーダンス (剛壁は 0)。off でも従来式の
 	 * Z/(rho c) が入るので、両モードの壁を同じ土俵で比べられる。 */

@@ -1,7 +1,7 @@
 /* ga_ofdx.c — .ofdx (JSON サイドカー) の読み取り (幾何音響ソルバー版)
  *
  * 必要キーのみを読む自前の tolerant scanner (外部 JSON ライブラリ禁止)。
- * 読むのは root.acoustic の下の 3 つだけで、未知キー・未知構造はすべて
+ * 読むのは root.acoustic の下の次のものだけで、未知キー・未知構造はすべて
  * 構文的に読み飛ばす (前方互換) :
  *
  *   absorption[] = [ { enabled, role, name, area, alpha[6], air_a }, ... ]
@@ -23,6 +23,10 @@
  *          diffraction_order, diffraction_between_obstacles,
  *          diffraction_reflections }
  *       幾何音響ソルバー固有の設定。すべて省略可 (省略時は既定値)。
+ *
+ *   feeds / obstacles / room など
+ *       FDTD 側と共有する opt-in の拡張。それぞれの関数の説明を参照 (直方体でない
+ *       室は room.fill = 余りを埋める障害物か、room.mesh = 三角形メッシュ)。
  */
 #include <math.h>
 #include <stdio.h>
@@ -524,7 +528,192 @@ static int parse_fill_row(ga_t *g, js_t *j)
 	return 0;
 }
 
-/* acoustic.room : 読むのは fill だけ (他の子キーは読み飛ばす) */
+/* ── acoustic.room.mesh : 三角形メッシュの室 (ADR-0019) ────────────────
+ * "mesh": { "vertices": [x, y, z, ...], "parts": [ { "name", "role", "smooth",
+ *           "alpha", "scattering", "triangles": [i, j, k, ...] }, ... ] }
+ * 頂点は .ofd と同じ座標 [m]、三角形は頂点の番号 (0 起点) 3 個ずつ。role は
+ * 吸音表の行 (1 天井 / 2 側壁 / 3 後壁 / 4 床)、alpha を書けばその部位だけの
+ * 吸音率。acoustic 直下なので FDTD 側も同じキーを読む (scattering だけは幾何音響
+ * 専用)。形の点検は ga_mesh.c。 */
+
+/* 数の並びを読む (個数の上限 max) */
+static int parse_numbers(ga_t *g, js_t *j, int max, const char *what, double **out, int *n)
+{
+	double *a = NULL;
+	int cap = 0;
+	*out = NULL;
+	*n = 0;
+	if (jexpect(j, '[')) return 1;
+	if (jpeek(j) == ']') { j->s++; return 0; }
+	for (;;) {
+		double v;
+		if (jnumber(j, &v)) { free(a); return 1; }
+		if (*n == cap) {
+			double *q;
+			if (cap >= max) {
+				ga_err(g, ".ofdx acoustic.room.mesh: too many %s (the limit is %d)",
+				       what, max / 3);
+				free(a);
+				return 1;
+			}
+			cap = cap ? 2 * cap : 256;
+			if (cap > max) cap = max;
+			q = (double *)realloc(a, (size_t)cap * sizeof(double));
+			if (!q) {
+				ga_err(g, "out of memory (.ofdx acoustic.room.mesh %s)", what);
+				free(a);
+				return 1;
+			}
+			a = q;
+		}
+		a[(*n)++] = v;
+		if (jpeek(j) == ',') { j->s++; continue; }
+		break;
+	}
+	if (jexpect(j, ']')) { free(a); return 1; }
+	if (*n % 3 != 0) {
+		ga_err(g, ".ofdx acoustic.room.mesh: %d numbers in \"%s\" is not a multiple of 3",
+		       *n, what);
+		free(a);
+		return 1;
+	}
+	*out = a;
+	return 0;
+}
+
+static int parse_mesh_part(ga_t *g, js_t *j)
+{
+	ga_mesh_t *m = g->mesh;
+	ga_mpart_t *q = (ga_mpart_t *)realloc(m->pt, (size_t)(m->np + 1) * sizeof(ga_mpart_t));
+	char key[64];
+	double v, *tri = NULL;
+	int b, i, n = 0;
+	arow_t row;
+	if (!q) {
+		ga_err(g, "out of memory (.ofdx acoustic.room.mesh parts)");
+		return 1;
+	}
+	m->pt = q;
+	q += m->np;
+	memset(q, 0, sizeof(*q));
+	memset(&row, 0, sizeof(row));
+	if (jexpect(j, '{')) return 1;
+	if (jpeek(j) == '}') j->s++;
+	else for (;;) {
+		if (jstring(j, key, sizeof(key)) || jexpect(j, ':')) goto bad;
+		if (!strcmp(key, "name")) {
+			if (jstring(j, q->name, sizeof(q->name))) goto bad;
+		}
+		else if (!strcmp(key, "role")) {
+			if (jnumber(j, &v)) goto bad;
+			q->role = (v == 1.0 || v == 2.0 || v == 3.0 || v == 4.0) ? (int)v : 0;
+		}
+		else if (!strcmp(key, "smooth")) {
+			if (jbool(j, &q->smooth)) goto bad;
+		}
+		else if (!strcmp(key, "alpha")) {
+			row.acount = 0;
+			if (parse_alpha_array(j, &row)) goto bad;
+		}
+		else if (!strcmp(key, "scattering")) {
+			if (parse_scatter(g, j, q->scatter, &q->has_scat, "acoustic.room.mesh.parts"))
+				goto bad;
+		}
+		else if (!strcmp(key, "triangles")) {
+			free(tri);
+			if (parse_numbers(g, j, 3 * GA_MESH_TRI_MAX, "triangles", &tri, &n)) return 1;
+		}
+		else if (jskip(j)) goto bad;
+		if (jpeek(j) == ',') { j->s++; continue; }
+		if (jexpect(j, '}')) goto bad;
+		break;
+	}
+	if (q->role == 0) {
+		ga_err(g, ".ofdx acoustic.room.mesh: parts[%d]%s%s needs \"role\": 1 (ceiling), "
+		       "2 (side wall), 3 (rear wall) or 4 (floor)", m->np, q->name[0] ? " " : "",
+		       q->name);
+		goto bad;
+	}
+	if (m->nt + n / 3 > GA_MESH_TRI_MAX) {
+		ga_err(g, ".ofdx acoustic.room.mesh: too many triangles (the limit is %d)",
+		       GA_MESH_TRI_MAX);
+		goto bad;
+	}
+	if (row.acount > 0) {
+		q->has_alpha = 1;
+		for (b = 0; b < GA_NBAND; b++) q->alpha[b] = row.a[(b < row.acount) ? b : row.acount - 1];
+	}
+	q->t0 = m->nt;
+	q->nt = n / 3;
+	if (n > 0) {
+		int *t = (int *)realloc(m->t, (size_t)(3 * m->nt + n) * sizeof(int));
+		int *p = t ? (int *)realloc(m->part, (size_t)(m->nt + n / 3) * sizeof(int)) : NULL;
+		if (t) m->t = t;
+		if (p) m->part = p;
+		if (!t || !p) {
+			ga_err(g, "out of memory (.ofdx acoustic.room.mesh triangles)");
+			goto bad;
+		}
+		for (i = 0; i < n; i++) {
+			if (tri[i] != floor(tri[i]) || fabs(tri[i]) > 1e9) {
+				ga_err(g, ".ofdx acoustic.room.mesh: parts[%d] has a vertex number "
+				       "that is not an integer (%g)", m->np, tri[i]);
+				goto bad;
+			}
+			t[3 * m->nt + i] = (int)tri[i];
+		}
+		for (i = 0; i < n / 3; i++) p[m->nt + i] = m->np;
+		m->nt += n / 3;
+	}
+	m->np++;
+	free(tri);
+	return 0;
+bad:
+	free(tri);
+	return 1;
+}
+
+static int parse_mesh(ga_t *g, js_t *j)
+{
+	char key[64];
+	int n;
+	if (g->mesh) {
+		ga_err(g, ".ofdx acoustic.room.mesh is given twice");
+		return 1;
+	}
+	g->mesh = (ga_mesh_t *)calloc(1, sizeof(ga_mesh_t));
+	if (!g->mesh) {
+		ga_err(g, "out of memory (.ofdx acoustic.room.mesh)");
+		return 1;
+	}
+	if (jexpect(j, '{')) return 1;
+	if (jpeek(j) == '}') { j->s++; return 0; }
+	for (;;) {
+		if (jstring(j, key, sizeof(key)) || jexpect(j, ':')) return 1;
+		if (!strcmp(key, "vertices")) {
+			free(g->mesh->v);
+			g->mesh->v = NULL;
+			if (parse_numbers(g, j, 3 * GA_MESH_VERT_MAX, "vertices", &g->mesh->v, &n))
+				return 1;
+			g->mesh->nv = n / 3;
+		}
+		else if (!strcmp(key, "parts")) {
+			if (jexpect(j, '[')) return 1;
+			if (jpeek(j) == ']') j->s++;
+			else for (;;) {
+				if (parse_mesh_part(g, j)) return 1;
+				if (jpeek(j) == ',') { j->s++; continue; }
+				if (jexpect(j, ']')) return 1;
+				break;
+			}
+		}
+		else if (jskip(j)) return 1;
+		if (jpeek(j) == ',') { j->s++; continue; }
+		return jexpect(j, '}');
+	}
+}
+
+/* acoustic.room : 読むのは fill と mesh (他の子キーは読み飛ばす) */
 static int parse_room(ga_t *g, js_t *j)
 {
 	char key[64];
@@ -542,6 +731,9 @@ static int parse_room(ga_t *g, js_t *j)
 				if (jexpect(j, ']')) return 1;
 				break;
 			}
+		}
+		else if (!strcmp(key, "mesh") && jpeek(j) != 'n') {      /* null は無いのと同じ */
+			if (parse_mesh(g, j)) return 1;
 		}
 		else {
 			if (jskip(j)) return 1;
@@ -931,7 +1123,7 @@ static int walk_acoustic(ga_t *g, js_t *j)
 			if (!g->angle_dep_ga) g->angle_dep = bv;
 		}
 		else if (!strcmp(key, "room")) {
-			/* 直方体でない室 (ADR-0017)。キーが無ければ従来どおり直方体 */
+			/* 直方体でない室 (ADR-0017 / ADR-0019)。キーが無ければ従来どおり直方体 */
 			if (parse_room(g, j)) return 1;
 		}
 		else if (!strcmp(key, "obstacles")) {

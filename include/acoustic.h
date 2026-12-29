@@ -96,6 +96,47 @@ typedef struct {
 	int    sgn;
 } ac_oface_t;
 
+/* ── 三角形メッシュの室 (.ofdx acoustic.room.mesh — OpenFDTD-X の ADR-0019、mesh.c) ──
+ * あれば、室の境界は .ofd のメッシュ範囲の直方体ではなくこのメッシュになる。
+ * 三角形の頂点は、読んだあと室の側から見て反時計回りにそろえる (法線 n は室の側) */
+#define AC_MESH_TRI_MAX   200000   /* 三角形の数の上限 */
+#define AC_MESH_VERT_MAX  600000   /* 頂点の数の上限 */
+
+typedef struct {                   /* 部位 : 材質と role を共有する三角形の組 */
+	char   name[AC_NAME_MAX];
+	int    role;                   /* 1 天井 / 2 側壁 / 3 後壁 / 4 床 (吸音表の行) */
+	int    smooth;                 /* 曲面の印 (幾何音響だけが使う。ここでは表示だけ) */
+	int    t0, nt;                 /* 三角形の先頭と数 */
+	int    has_alpha;              /* 0 = role の行の吸音率を使う */
+	double bands[AC_NBAND_OFDX];   /* バンド別吸音率 */
+	double area;                   /* [m^2] (メッシュから厳密) */
+	double alpha;                  /* 実効吸音率 (外壁と同じく有効帯域内のバンド平均) */
+	double zeta;                   /* 規格化インピーダンス (剛は 0) */
+	long   nface;                  /* インピーダンス更新する格子面の数 */
+	ac_fdfit_t fd;                 /* 周波数依存インピーダンスのフィット */
+} ac_mpart_t;
+
+typedef struct {                   /* セルの中心を通る格子線と三角形の交点 */
+	double x;                      /* 線に沿った座標 [m] */
+	int    tri;
+	int    dir;                    /* +1 = 線の向きに進むと室へ入る、-1 = 出る */
+} ac_mcross_t;
+
+typedef struct {
+	int         nv, nt, np;
+	double     *v;                 /* 頂点 (3 * nv) [m] */
+	int        *t;                 /* 三角形の頂点の番号 (3 * nt) */
+	int        *part;              /* 三角形 -> 部位 */
+	ac_mpart_t *pt;
+	double     *n;                 /* 法線 (3 * nt)。面積 0 の三角形は 0 */
+	double      lo[3], hi[3];      /* 外接箱 */
+	double      vol, stot;         /* 容積・表面積 (メッシュから厳密) */
+	double      gvol;              /* 格子の上の容積 (中心が室の中にあるセル) */
+	int        *ls[3];             /* 軸ごと : 線 l の交点 = cr[ls[l] .. ls[l+1]-1] */
+	ac_mcross_t *cr[3];
+	long        nthin;             /* 1 セルより薄い壁として閉じた格子面の数 */
+} ac_mesh_t;
+
 typedef struct {
 	char   name[AC_NAME_MAX];   /* .ofd point 行の "# 名前" (空可) */
 	char   file[AC_NAME_MAX + 16]; /* 出力 WAV ファイル名 (setup で決定) */
@@ -136,6 +177,7 @@ typedef struct {
 	unsigned char *fill_role;
 	int            nfill;
 	double         room_vol, room_area;  /* 埋め草を除いた室 (nfill > 0 のとき) */
+	ac_mesh_t     *mesh;               /* 三角形メッシュの室 (NULL = 使わない) */
 	ac_oface_t    *oface;              /* 吸音性の障害物の界面 (setup で作成) */
 	long           noface;
 	double     srcx, srcy, srcz;       /* feed #1 の位置 (metadata の source 用) */
@@ -258,6 +300,19 @@ int ac_read_ofdx(ac_t *ac);               /* 無ければ既定値のまま 0 �
 int  ac_setup(ac_t *ac);
 int  ac_run(ac_t *ac);                    /* stdout に "progress a/b" を出す */
 void ac_free(ac_t *ac);
+
+/* mesh.c : 三角形メッシュの室 (1 = 失敗、理由は ac_err 済み)
+ *   ac_mesh_prepare  : 点検と、容積・表面積
+ *   ac_mesh_voxelize : セルの中心が室の外なら out[] = 1
+ *   ac_mesh_tri      : 軸 ax に垂直な格子面 (セル (i,j,k) の負の側) が表す三角形
+ *   ac_mesh_close    : 1 セルより薄い壁の中の格子面を閉じる (面マスクを作った後)
+ *   ac_mesh_inside   : 点が室の中か */
+int  ac_mesh_prepare(ac_t *ac);
+int  ac_mesh_voxelize(ac_t *ac, unsigned char *out);
+int  ac_mesh_tri(const ac_t *ac, int ax, int i, int j, int k);
+void ac_mesh_close(ac_t *ac);
+int  ac_mesh_inside(const ac_mesh_t *m, const double p[3]);
+void ac_mesh_free(ac_t *ac);
 
 /* wav.c : float32 モノラル WAV (44 byte ヘッダ、WAVE_FORMAT_IEEE_FLOAT) */
 int ac_write_wav_f32(const char *path, int fs, const double *x, int n);

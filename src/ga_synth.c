@@ -242,7 +242,8 @@ int ga_synth(ga_t *g)
 			}
 			ga_log(g, "point #%d: image sources up to order %d over %d "
 			       "surfaces -> %d visible, %d blocked by obstacles "
-			       "(%d source%s)", r + 1, g->order, g->nsurf,
+			       "(%d source%s)", r + 1, g->order,
+			       g->nsurf - (g->mesh ? GA_NWALL : 0),
 			       g->recv[r].nimage, g->recv[r].nblocked,
 			       g->nsrc, (g->nsrc > 1) ? "s" : "");
 			g->recv[r].ndiff = 0;

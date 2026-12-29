@@ -31,6 +31,11 @@
  *   外壁と共有。面と最寄りの p 節点の間は外壁と同じ半セル)。材質なしの
  *   障害物の面はマスクで v ≡ 0 (剛体、厳密に無損失)。
  *
+ * 直方体でない室 : 直方体の余りを障害物で埋める (acoustic.room.fill) か、室の境界を
+ *   三角形メッシュで与える (acoustic.room.mesh — mesh.c)。どちらも、室の外のセルを
+ *   剛体にして、流体との界面を部位の吸音率で更新する。傾いた面は格子では階段に
+ *   なって面積が増えるので、インピーダンスを |nx|+|ny|+|nz| 倍して合わせる。
+ *
  * 外壁境界 (局所反応インピーダンス) :
  *   Z = ρc·(1+√(1-α))/(1-√(1-α))。これは平面波の圧力反射係数
  *   R = (Z-ρc)/(Z+ρc) = √(1-α) の逆変換そのもの (エネルギー反射率 R² = 1-α)。
@@ -600,6 +605,27 @@ static int fill_measure(ac_t *ac, double *absorb)
 	return 0;
 }
 
+/* 音源・受音点がメッシュの室の中にあり、その点のセルも室のセルか。だめなら理由を
+ * 出して 0 (障害物の中かどうかは、このあと呼び出し側が調べる) */
+static int in_mesh_room(ac_t *ac, const char *what, int no, double x, double y, double z,
+                        int i, int j, int k)
+{
+	const double p[3] = { x, y, z };
+	if (!ac_mesh_inside(ac->mesh, p)) {
+		ac_err(ac, "%s #%d (%.4g, %.4g, %.4g) is outside the room mesh "
+		       "(.ofdx acoustic.room.mesh)", what, no, x, y, z);
+		return 0;
+	}
+	if (ac->solid[((size_t)k * ac->ny + j) * ac->nx + i] &&
+	    geom_containing(ac, i, j, k) < 0) {
+		ac_err(ac, "%s #%d (%.4g, %.4g, %.4g) is too close to the room mesh for this grid: "
+		       "the center of its cell is outside the room — move it at least one cell "
+		       "(%.4g m) away from the wall", what, no, x, y, z, ac->dx);
+		return 0;
+	}
+	return 1;
+}
+
 int ac_setup(ac_t *ac)
 {
 	const double c = AC_C0, rho = AC_RHO0;
@@ -607,6 +633,7 @@ int ac_setup(ac_t *ac)
 	long long cells;
 	size_t np, nvx, nvy, nvz;
 	unsigned short *gown = NULL;   /* 剛体セル → 形状番号+1 (吸音性の障害物があるときだけ) */
+	unsigned char *mout = NULL;    /* 1 = メッシュの室の外のセル (メッシュの室のときだけ) */
 	int i, j, k, n, w;
 	int nx, ny, nz;
 
@@ -760,6 +787,19 @@ int ac_setup(ac_t *ac)
 		ac->gvox[n].alpha = sum / ac->alpha_nband;
 		fd_fit(ac, ac->obs_bands + (size_t)n * AC_NBAND_OFDX, &ac->gvox[n].fd);
 	}
+	/* 三角形メッシュの室 : 形の点検と、部位の材質 (alpha の省略は role の壁と同じ) */
+	if (ac->mesh && ac_mesh_prepare(ac)) return 1;
+	for (n = 0; ac->mesh && n < ac->mesh->np; n++) {
+		static const int role_wall[5] = { 0, AC_ZP, AC_YM, AC_XM, AC_ZM };
+		ac_mpart_t *q = &ac->mesh->pt[n];
+		double sum = 0.0;
+		int b;
+		if (!q->has_alpha)
+			memcpy(q->bands, ac->alpha_bands[role_wall[q->role]], sizeof(q->bands));
+		for (b = 0; b < ac->alpha_nband; b++) sum += q->bands[b];
+		q->alpha = sum / ac->alpha_nband;
+		fd_fit(ac, q->bands, &q->fd);
+	}
 
 	/* ── 計算時間 : T = clamp(1.5·T_Sabine, 0.5, 3.0)
 	 * T_Sabine = 0.161·V/A。A は吸音表 (壁 6 面 × 実効 α) から。
@@ -777,6 +817,14 @@ int ac_setup(ac_t *ac)
 		       "m^3 (box %.6g), S = %.6g m^2 (counted on the grid, slanted faces "
 		       "corrected for the staircase)", ac->nfill, vol, box, ac->room_area);
 		ac_log(ac, "room: the impedance of slanted parts is scaled by |nx|+|ny|+|nz| "
+		       "so that the staircase does not absorb more than the true area");
+	}
+	if (ac->mesh) {
+		vol = ac->mesh->vol;
+		area = 0.0;
+		for (n = 0; n < ac->mesh->np; n++)
+			area += ac->mesh->pt[n].alpha * ac->mesh->pt[n].area;
+		ac_log(ac, "room: the impedance of slanted faces is scaled by |nx|+|ny|+|nz| "
 		       "so that the staircase does not absorb more than the true area");
 	}
 	ac->tsab = (area > 1e-12) ? AC_SABINE_COEF * vol / area : -1.0;
@@ -842,6 +890,8 @@ int ac_setup(ac_t *ac)
 			if (ac->angle_dep && ac->alpha[w] > amax) clamped = 1;
 		for (n = 0; n < ac->ngeom; n++)
 			if (ac->angle_dep && ac->gvox[n].alpha > amax) clamped = 1;
+		for (n = 0; ac->mesh && n < ac->mesh->np; n++)
+			if (ac->angle_dep && ac->mesh->pt[n].alpha > amax) clamped = 1;
 		if (ac->angle_dep) {
 			ac_log(ac, "angle-dependent absorption: locally reacting boundary "
 			       "Z = rho c zeta; zeta solved from the random-incidence alpha "
@@ -873,6 +923,7 @@ int ac_setup(ac_t *ac)
 		ac->wrigid[w] = bnd_coeffs(ac, ac->alpha[w], &ac->wfd[w], 1.0, &ac->wZ[w],
 		                           &ac->wA[w], &ac->wB[w], &ac->wC[w],
 		                           &ac->wzeta[w]);
+		if (ac->mesh) continue;    /* メッシュの室では、外壁に音は届かない (部位の行を後で出す) */
 		ac_log(ac, "wall %d (%s): alpha = %.4g (mean of %d band(s), "
 		       "<= %.4g Hz), zeta = %.4g -> %s", w,
 		       (w == AC_XM) ? "x-" : (w == AC_XP) ? "x+" :
@@ -999,6 +1050,21 @@ int ac_setup(ac_t *ac)
 			ac_log(ac, "voxelizer: %d geometries (all treated as rigid) -> "
 			       "%zu solid cells", ac->ngeom, nsolid);
 	}
+	if (ac->mesh) {                /* 室の外も剛体セルにする (中の障害物はそのまま) */
+		size_t c2;
+		mout = (unsigned char *)malloc(np);
+		if (!mout) {
+			free(gown);
+			ac_err(ac, "out of memory (room mesh map, %lld cells)", cells);
+			return 1;
+		}
+		if (ac_mesh_voxelize(ac, mout)) {
+			free(gown);
+			free(mout);
+			return 1;
+		}
+		for (c2 = 0; c2 < np; c2++) if (mout[c2]) ac->solid[c2] = 1;
+	}
 
 	/* ── 面マスク : 両側とも流体の内部面のみ更新する ── */
 	for (k = 0; k < nz; k++)
@@ -1019,13 +1085,16 @@ int ac_setup(ac_t *ac)
 				ac->mvz[((size_t)k * ny + j) * nx + i] =
 					!ac->solid[((size_t)(k - 1) * ny + j) * nx + i] &&
 					!ac->solid[((size_t)k * ny + j) * nx + i];
+	if (ac->mesh) ac_mesh_close(ac);
 
 	/* ── 吸音性の障害物の界面 (流体セルと、材質を持つ剛体セルの間の面) ──
 	 * 外壁と同じ半陰的インピーダンス更新をする (面と最寄りの p 節点の間は
 	 * 外壁と同じ半セル)。剛体が面の負側なら外壁 x- と同じ式、正側なら x+ と
 	 * 同じ式。数え上げ → 確保 → 記入の 2 パス。材質なしの剛体の面は従来どおり
-	 * マスクで v ≡ 0 のまま (厳密に無損失)。 */
-	if (gown) {
+	 * マスクで v ≡ 0 のまま (厳密に無損失)。
+	 * メッシュの室では、室の外のセルとの間の面が室の壁になる。その面を表す三角形の
+	 * 部位の材質を使い、階段の面積を |nx|+|ny|+|nz| で補正する (fill_slope と同じ)。 */
+	if (gown || mout) {
 		long cnt = 0, pass;
 		for (pass = 0; pass < 2; pass++) {
 			long m = 0;
@@ -1037,14 +1106,22 @@ int ac_setup(ac_t *ac)
 						for (i = ex; i < nx; i++) {
 							size_t ca = ((size_t)(k - ez) * ny + (j - ey)) * nx + (i - ex);
 							size_t cb = ((size_t)k * ny + j) * nx + i;
+							const double *nt = NULL;           /* メッシュの面の法線 */
+							ac_mpart_t *q = NULL;              /* メッシュの面の部位 */
 							size_t cs, cf;
-							int g, sg;
+							int g = -1, sg;
 							if (ac->solid[ca] == ac->solid[cb]) continue;
 							cs = ac->solid[ca] ? ca : cb;      /* 剛体側 */
 							cf = ac->solid[ca] ? cb : ca;      /* 流体側 */
 							sg = ac->solid[ca] ? -1 : +1;      /* 剛体が負側なら -1 */
-							g = (int)gown[cs] - 1;
-							if (g < 0 || ac->gvox[g].alpha < 1e-6) continue;
+							if (mout && mout[cs]) {
+								const int t = ac_mesh_tri(ac, ax, i, j, k);
+								if (t < 0) continue;           /* 起きない (線が必ず面を横切る) */
+								q = &ac->mesh->pt[ac->mesh->part[t]];
+								nt = ac->mesh->n + 3 * (size_t)t;
+							}
+							else if (gown) g = (int)gown[cs] - 1;
+							if (q ? q->alpha < 1e-6 : (g < 0 || ac->gvox[g].alpha < 1e-6)) continue;
 							if (pass == 1) {
 								ac_oface_t *o = &ac->oface[m];
 								double Zd, zd;
@@ -1054,11 +1131,19 @@ int ac_setup(ac_t *ac)
 								o->vi = (ax == 0) ? ((size_t)k * ny + j) * (nx + 1) + i
 								      : (ax == 1) ? ((size_t)k * (ny + 1) + j) * nx + i
 								                  : ((size_t)k * ny + j) * nx + i;
-								bnd_coeffs(ac, ac->gvox[g].alpha, &ac->gvox[g].fd,
-								           (ac->fill_role && ac->fill_role[g])
-								             ? fill_slope(ac, g, ax, sg, i, j, k) : 1.0,
-								           &Zd, &o->A, &o->B, &o->C, &zd);
-								ac->gvox[g].nface++;
+								if (q) {
+									bnd_coeffs(ac, q->alpha, &q->fd,
+									           fabs(nt[0]) + fabs(nt[1]) + fabs(nt[2]),
+									           &Zd, &o->A, &o->B, &o->C, &zd);
+									q->nface++;
+								}
+								else {
+									bnd_coeffs(ac, ac->gvox[g].alpha, &ac->gvox[g].fd,
+									           (ac->fill_role && ac->fill_role[g])
+									             ? fill_slope(ac, g, ax, sg, i, j, k) : 1.0,
+									           &Zd, &o->A, &o->B, &o->C, &zd);
+									ac->gvox[g].nface++;
+								}
 							}
 							m++;
 						}
@@ -1069,6 +1154,7 @@ int ac_setup(ac_t *ac)
 				                                 sizeof(ac_oface_t));
 				if (!ac->oface) {
 					free(gown);
+					free(mout);
 					ac_err(ac, "out of memory (%ld obstacle faces)", cnt);
 					return 1;
 				}
@@ -1076,7 +1162,9 @@ int ac_setup(ac_t *ac)
 		}
 		ac->noface = cnt;
 		free(gown);
+		free(mout);
 		gown = NULL;
+		mout = NULL;
 	}
 	for (n = 0; n < ac->ngeom; n++) {
 		ac_gvox_t *gv = &ac->gvox[n];
@@ -1090,6 +1178,17 @@ int ac_setup(ac_t *ac)
 		if (gv->alpha >= 1e-6)
 			fd_log(ac, "obstacle", n + 1,
 			       ac->obs_bands + (size_t)n * AC_NBAND_OFDX, &gv->fd);
+	}
+	for (n = 0; ac->mesh && n < ac->mesh->np; n++) {
+		ac_mpart_t *q = &ac->mesh->pt[n];
+		double Zd, Ad, Bd, Cd;
+		bnd_coeffs(ac, q->alpha, &q->fd, 1.0, &Zd, &Ad, &Bd, &Cd, &q->zeta);
+		ac_log(ac, "room mesh: part #%d%s%s: role %d, %d triangles, %.6g m^2, alpha = %.4g "
+		       "(mean of %d band(s), %s), zeta = %.4g -> %s, %ld grid faces", n + 1,
+		       q->name[0] ? " " : "", q->name, q->role, q->nt, q->area, q->alpha,
+		       ac->alpha_nband, q->has_alpha ? "its own" : "from its role", q->zeta,
+		       (q->alpha < 1e-6) ? "rigid" : "impedance", q->nface);
+		if (q->alpha >= 1e-6) fd_log(ac, "room mesh part", n + 1, q->bands, &q->fd);
 	}
 
 	/* ── 使用する音源集合 (複数音源の契約 : ADR-0010) ──
@@ -1118,6 +1217,7 @@ int ac_setup(ac_t *ac)
 		int is = snap_cell(sx, ac->x0, ac->dx, nx);
 		int js = snap_cell(sy, ac->y0, ac->dx, ny);
 		int ks = snap_cell(sz, ac->z0, ac->dx, nz);
+		if (ac->mesh && !in_mesh_room(ac, "feed", n + 1, sx, sy, sz, is, js, ks)) return 1;
 		if (ac->solid[((size_t)ks * ny + js) * nx + is]) {
 			int gi = geom_containing(ac, is, js, ks);
 			if (gi >= 0)
@@ -1148,6 +1248,8 @@ int ac_setup(ac_t *ac)
 		r->ic = snap_cell(r->x, ac->x0, ac->dx, nx);
 		r->jc = snap_cell(r->y, ac->y0, ac->dx, ny);
 		r->kc = snap_cell(r->z, ac->z0, ac->dx, nz);
+		if (ac->mesh && !in_mesh_room(ac, "point", n + 1, r->x, r->y, r->z,
+		                              r->ic, r->jc, r->kc)) return 1;
 		if (ac->solid[((size_t)r->kc * ny + r->jc) * nx + r->ic]) {
 			/* 剛体内の受音点は測れない。どの形状に入っているかと、
 			 * 典型的な直し方 (耳の高さへ上げる) を添えて失敗する。 */
@@ -1472,6 +1574,7 @@ void ac_free(ac_t *ac)
 	free(ac->geom);  ac->geom = NULL;
 	free(ac->gvox);  ac->gvox = NULL;
 	free(ac->fill_role); ac->fill_role = NULL;
+	ac_mesh_free(ac);
 	free(ac->obs_has); ac->obs_has = NULL;
 	free(ac->obs_bands); ac->obs_bands = NULL;
 	free(ac->oface); ac->oface = NULL;

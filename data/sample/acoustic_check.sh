@@ -65,6 +65,13 @@
 #      軸に沿った室 (容積・表面積・有効帯域・早期反射 / FDTD のレベル ±1 dB)、
 #      片流れ・切妻・扇形・L 字の容積と表面積が閉形式と一致、直方体で埋めた
 #      室 = 小さい室 (FDTD はビット一致)、不正な指定は非零終了
+#  (R) 三角形メッシュの室 (acoustic.room.mesh、両ソルバー) : 2 方向に傾けた直方体の
+#      室 = 軸に沿った室 (容積・表面積・像の数・早期反射・幾何音響のレベル ±0.2 dB /
+#      FDTD ±1.5 dB)、格子に載る直方体・L 字 = 同じ形の室 (FDTD はビット一致、幾何
+#      音響は 2 次回折を含めて 1e-6)、床に台を彫った室 = 台を障害物で置いた室 (1e-6)、
+#      曲がった壁とドームの反射 = 曲面鏡の閉形式 ±5%、
+#      円柱と球の共鳴 = ベッセル関数の閉形式 (周波数 ±2%、減衰 ±5%)、1 セルより薄い
+#      壁が音を通さない、決定性、null = キーなし、warning、不正な指定は非零終了
 #  (L) バンド別の散乱係数 (scattering の配列指定) : s_b = 0 のバンドの DFT が
 #      閉形式 |A0 e^{-iwt0} + A1 e^{-iwt1}| と ±1% (そのバンドは鏡面が
 #      減らず拡散も混ざらない)、3 つの指定経路 (absorption 行 / 室既定 /
@@ -2593,6 +2600,376 @@ for _c in 'norole|1 4.8 6 0 4 0 3|{ "geometry": 1 }' 'noindex|1 4.8 6 0 4 0 3|{ 
 	done
 done
 if [ "$_bad" -eq 0 ]; then say_ok "room fill bad input exit" " (4 通り x 2 本、理由つき)"; else say_ng "room fill bad input exit"; fi
+
+echo "--- (R) triangle-mesh room (acoustic.room.mesh, both solvers)"
+# 室の境界を閉じた三角形メッシュで与える (ADR-0019)。導出は room_mesh.ofd
+ga_run room_mesh_g room_mesh.ofd room_mesh.ofdx && ga_run room_mesh_gb room_mesh_box.ofd room_mesh_box.ofdx && {
+	d="$WORK/room_mesh_g"; e="$WORK/room_mesh_gb"
+	chk "room mesh GA volume" "$(json_num "$d/metadata.json" volume_m3)" 15.36 1e-7
+	chk "room mesh GA surface" "$(json_num "$d/metadata.json" surface_m2)" 37.76 1e-7
+	chk "room mesh GA images" "$(json_num "$d/metadata.json" image_sources)" 63 0
+	dump "$d/rir.wav" | awk 'NR <= 576' > "$d/r.txt"
+	dump "$e/rir.wav" | awk 'NR <= 576' > "$e/r.txt"
+	rel_l2 "room mesh GA early" "$e/r.txt" "$d/r.txt" 1e-5
+	for _r in rir.wav rir_r2.wav rir_r3.wav rir_r4.wav rir_r5.wav rir_r6.wav rir_r7.wav rir_r8.wav; do
+		{ dump "$d/$_r"; echo x; dump "$e/$_r"; } |
+			awk '$1 == "x" { k = 1; next } { s[k + 0] += $1 * $1 } END { printf "%.6f\n", 10 * log(s[0] / s[1]) / log(10) }'
+	done | awk '{ a = ($1 < 0) ? -$1 : $1; if (a > m) m = a; n++ }
+		END { ok = (n == 8 && m <= 0.2);
+		      printf "%-26s max |d| = %.3f dB (%d points) -> %s (<= 0.2 dB)\n", "room mesh GA level", m, n, ok ? "OK" : "NG"; exit ok ? 0 : 1 }' || status=1
+}
+run_case room_mesh room_mesh.ofd room_mesh.ofdx && run_case room_mesh_box room_mesh_box.ofd room_mesh_box.ofdx && {
+	d="$WORK/room_mesh"
+	chk "room mesh FDTD volume" "$(json_num "$d/metadata.json" volume_m3)" 15.36 1e-7
+	chk "room mesh FDTD surface" "$(json_num "$d/metadata.json" surface_m2)" 37.76 1e-7
+	awk -v a="$(room_energy "$d")" -v e="$(room_energy "$WORK/room_mesh_box")" 'BEGIN {
+		d = 10 * log(a / e) / log(10); ok = (d > -1.5 && d < 1.5);
+		printf "%-26s %+.2f dB -> %s (|d| <= 1.5 dB)\n", "room mesh FDTD level", d, ok ? "OK" : "NG"; exit ok ? 0 : 1 }' || status=1
+}
+# メッシュを作る補助関数 (acoustic.room のキー "mesh": {...} を 1 行で出す)。面は外から
+# 見て反時計回り (ソルバーは向きがそろっていれば裏表を問わない)
+#   prism_mesh : 平面図を押し出した室。標準入力は反時計回りの頂点 "x y k" (k = その頂点
+#     から次の頂点への壁の部位。使わない番号なら壁が抜ける)。1 番目の頂点から全部の
+#     頂点が見える形に限る。部位 0 は床、1 は天井、2 以降が壁
+prism_mesh() {   # prism_mesh <z0> <z1> <部位の属性 "|" 区切り>
+	awk -v z0="$1" -v z1="$2" -v tab="$3" 'BEGIN { n = 0 }
+		NF >= 3 { x[n] = $1; y[n] = $2; q[n] = $3; n++ }
+		END {
+			np = split(tab, at, "|"); printf "\"mesh\": { \"vertices\": [";
+			for (i = 0; i < 2 * n; i++) printf "%s%.17g, %.17g, %.17g", (i ? ", " : ""), x[i % n], y[i % n], (i < n) ? z0 : z1;
+			printf "], \"parts\": [";
+			for (k = 0; k < np; k++) {
+				printf "%s{ %s, \"triangles\": [", (k ? ", " : ""), at[k + 1]; s = "";
+				if (k == 0) for (i = 1; i < n - 1; i++) { printf "%s0, %d, %d", s, i + 1, i; s = ", " }
+				if (k == 1) for (i = 1; i < n - 1; i++) { printf "%s%d, %d, %d", s, n, n + i, n + i + 1; s = ", " }
+				if (k >= 2) for (i = 0; i < n; i++) if (q[i] == k) { j = (i + 1) % n;
+					printf "%s%d, %d, %d, %d, %d, %d", s, i, j, n + j, i, n + j, n + i; s = ", " }
+				printf "] }" }
+			printf "] }" }'
+}
+#   ball_mesh : 球の室 (緯度 nt 段 = 偶数、経度 np 分割)。北半球が 1 番目の部位、南が 2 番目
+ball_mesh() {   # ball_mesh <cx> <cy> <cz> <半径> <nt> <np> <部位の属性 "北|南">
+	awk -v cx="$1" -v cy="$2" -v cz="$3" -v a="$4" -v nt="$5" -v np="$6" -v tab="$7" '
+		function id(i, j) { return (i == 0) ? 0 : (i == nt) ? 1 : 2 + (i - 1) * np + j % np }
+		BEGIN {
+			pi = atan2(0, -1); split(tab, at, "|");
+			printf "\"mesh\": { \"vertices\": [%.17g, %.17g, %.17g, %.17g, %.17g, %.17g", cx, cy, cz + a, cx, cy, cz - a;
+			for (i = 1; i < nt; i++) for (j = 0; j < np; j++) { r = a * sin(pi * i / nt);
+				printf ", %.17g, %.17g, %.17g", cx + r * cos(2 * pi * j / np), cy + r * sin(2 * pi * j / np), cz + a * cos(pi * i / nt) }
+			printf "], \"parts\": [";
+			for (k = 0; k < 2; k++) {
+				printf "%s{ %s, \"triangles\": [", (k ? ", " : ""), at[k + 1]; s = "";
+				for (i = k * nt / 2; i < (k + 1) * nt / 2; i++) for (j = 0; j < np; j++) {
+					if (i < nt - 1) { printf "%s%d, %d, %d", s, id(i, j), id(i + 1, j), id(i + 1, j + 1); s = ", " }
+					if (i > 0) { printf "%s%d, %d, %d", s, id(i, j), id(i + 1, j + 1), id(i, j + 1); s = ", " } }
+				printf "] }" }
+			printf "] }" }'
+}
+#   ball_vs : その多面体の容積と表面積 (正 np 角形の輪切り = 相似な多角形の角錐台の和)
+ball_vs() {   # ball_vs <半径> <nt> <np> -> "V S"
+	awk -v p="$PI" -v a="$1" -v nt="$2" -v n="$3" 'BEGIN {
+		for (i = 0; i < nt; i++) {
+			q = a * sin(p * i / nt); r = a * sin(p * (i + 1) / nt); h = a * (cos(p * i / nt) - cos(p * (i + 1) / nt));
+			v += n / 2 * sin(2 * p / n) * h / 3 * (q * q + q * r + r * r);
+			s += n * sin(p / n) * (q + r) * sqrt(h * h + (q - r) * (q - r) * cos(p / n) * cos(p / n)) }
+		printf "%.12g %.12g\n", v, s }'
+}
+new_dir() {   # new_dir <dir> : 前回の出力を残さない空の作業ディレクトリ
+	rm -rf "${WORK:?}/${1:?}"; mkdir -p "$WORK/$1"
+}
+same_wav() {   # same_wav <名前> <wav> <wav> <補足>
+	if [ -s "$2" ] && cmp -s "$2" "$3"; then say_ok "$1" " ($4)"; else say_ng "$1" " ($4)"; fi
+}
+# 格子に載る直方体のメッシュ = 小さい直方体の室 (3 x 2.5 x 2 m、dx = 0.125 m — 2 進数で
+# 割り切れるので座標に丸めが入らない)。壁ごとに違う吸音率で、メッシュの側は後壁の行に
+# わざと違う値を書き、部位の alpha で正す。中に吸音性の障害物。FDTD はビット一致
+# (帯域内の周波数依存インピーダンス・角度依存吸音も)、幾何音響は 2 次回折も入れて 1e-6
+meshbox() {   # meshbox <dir> <0 = 直方体 / 1 = メッシュ> <room のキー> <acoustic の追加キー> <ga の追加キー、"-" なら FDTD だけ>
+	new_dir "$1/fd"; new_dir "$1/ga"
+	if [ "$2" -eq 1 ]; then
+		_m='xmesh = -0.125 26 3.125\nymesh = -0.125 22 2.625\nzmesh = -0.125 18 2.125'; _w='0.05'
+	else
+		_m='xmesh = 0 24 3\nymesh = 0 20 2.5\nzmesh = 0 16 2'; _w='0.4, 0.35, 0.3'
+	fi
+	printf "OpenFDTD 4 2\ntitle = box\n$_m\ngeometry = 1 1 0.625 1.0 1.25 1.75 0.0 0.75\nfeed = z 0.69 0.81 0.69 1 0 50\npoint = z 2.31 1.81 0.94\nend\n" > "$WORK/$1/fd/a.ofd"
+	printf '{ "acoustic": { %s "room": { %s }, "absorption": [ { "role": 1, "alpha": [0.2, 0.25, 0.3] }, { "role": 2, "alpha": [0.1, 0.1, 0.2] }, { "role": 3, "alpha": [%s] }, { "role": 4, "alpha": [0.3, 0.2] } ], "obstacles": [ { "geometry": 1, "alpha": [0.5] } ], "ga": { "image_order": 2, "rays": 3000, "scattering": 0%s } } }\n' \
+	    "$4" "$3" "$_w" "${5#-}" > "$WORK/$1/fd/a.ofdx"
+	cp "$WORK/$1/fd/a.ofd" "$WORK/$1/fd/a.ofdx" "$WORK/$1/ga/"
+	"$SOLVER" "$WORK/$1/fd" > /dev/null 2> "$WORK/$1/fd/err.txt" &&
+	{ [ "$5" = - ] || "$GA_SOLVER" "$WORK/$1/ga" > /dev/null 2> "$WORK/$1/ga/err.txt"; }
+}
+mb=$(printf '0 0 2\n3 0 3\n3 2.5 2\n0 2.5 3\n' | prism_mesh 0 2 '"role": 4|"role": 1|"role": 2|"role": 3, "alpha": [0.4, 0.35, 0.3]')
+for _c in 'plain||' 'diffr2||, "diffraction": true, "diffraction_order": 2' \
+          'fd-imp|"frequency_dependent_impedance": true,|-' 'angle|"angle_dependent_absorption": true,|'; do
+	_n=${_c%%|*}; _k=${_c#*|}
+	if meshbox "mb_ref_$_n" 0 '' "${_k%|*}" "${_k##*|}" && meshbox "mb_mesh_$_n" 1 "$mb" "${_k%|*}" "${_k##*|}"; then
+		if [ "$_n" != diffr2 ]; then
+			same_wav "room mesh box FDTD $_n" "$WORK/mb_ref_$_n/fd/rir.wav" "$WORK/mb_mesh_$_n/fd/rir.wav" "小さい室とビット一致"
+		fi
+		if [ "$_n" != fd-imp ]; then
+			dump "$WORK/mb_ref_$_n/ga/rir.wav" > "$WORK/mb_ref_$_n/r.txt"
+			dump "$WORK/mb_mesh_$_n/ga/rir.wav" > "$WORK/mb_mesh_$_n/r.txt"
+			rel_l2 "room mesh box GA $_n" "$WORK/mb_ref_$_n/r.txt" "$WORK/mb_mesh_$_n/r.txt" 1e-6
+		fi
+	else
+		say_ng "room mesh box $_n" " (solver failed)"
+	fi
+done
+# キーが null = 無いのと同じ
+if meshbox mb_null 0 '"mesh": null' '' '' && cmp -s "$WORK/mb_null/fd/rir.wav" "$WORK/mb_ref_plain/fd/rir.wav" &&
+   cmp -s "$WORK/mb_null/ga/rir.wav" "$WORK/mb_ref_plain/ga/rir.wav"; then
+	say_ok "room mesh null" " (両ソルバーともキーなしとビット一致)"
+else
+	say_ng "room mesh null"
+fi
+# 部位の散乱係数 (幾何音響だけのキー) = 同じ値を吸音率の行 (role 3) に書いたもの
+new_dir ps_row; new_dir ps_part
+cp "$WORK/mb_mesh_plain/ga/a.ofd" "$WORK/ps_row/"; cp "$WORK/mb_mesh_plain/ga/a.ofd" "$WORK/ps_part/"
+sed 's/"alpha": \[0.05\]/"alpha": [0.05], "scattering": 0.4/' "$WORK/mb_mesh_plain/ga/a.ofdx" > "$WORK/ps_row/a.ofdx"
+sed 's/"role": 3, "alpha": \[0.4/"role": 3, "scattering": 0.4, "alpha": [0.4/' "$WORK/mb_mesh_plain/ga/a.ofdx" > "$WORK/ps_part/a.ofdx"
+if "$GA_SOLVER" "$WORK/ps_row" > /dev/null 2>&1 && "$GA_SOLVER" "$WORK/ps_part" > /dev/null 2>&1 &&
+   cmp -s "$WORK/ps_row/rir.wav" "$WORK/ps_part/rir.wav" && ! cmp -s "$WORK/ps_row/rir.wav" "$WORK/mb_mesh_plain/ga/rir.wav"; then
+	say_ok "room mesh part scattering" " (吸音率の行に書いた値とビット一致)"
+else
+	say_ng "room mesh part scattering"
+fi
+# L 字の室 : メッシュ = 埋め草 (acoustic.room.fill)。FDTD はビット一致。幾何音響は像の数と
+# 波形 : 埋め草の面が壁に重なっていても、実在する像を落とさない (受音点 r2 が番人)
+lroom() {   # lroom <dir> <xyz のメッシュ範囲 "|" 区切り> <geometry 行 または ''> <room のキー>
+	new_dir "$1/fd"; new_dir "$1/ga"
+	{ printf 'OpenFDTD 4 2\ntitle = L-shaped room\nxmesh = %s\nymesh = %s\nzmesh = %s\n' "${2%%|*}" "$(echo "$2" | cut -d'|' -f2)" "${2##*|}"
+	  if [ -n "$3" ]; then printf 'geometry = 1 %s\n' "$3"; fi
+	  printf 'feed = z 4.15 0.85 0.7 1 0 50\npoint = z 1.1 3.3 0.77 # r1\npoint = z 4.55 1.6 1.04 # r2\npoint = z 1.53 1.3 1.2 # r3\nend\n'; } > "$WORK/$1/fd/a.ofd"
+	printf '{ "acoustic": { "room": { %s }, "absorption": [ { "role": 1, "alpha": [0.15] }, { "role": 2, "alpha": [0.3] }, { "role": 3, "alpha": [0.25] }, { "role": 4, "alpha": [0.1] } ], "ga": { "image_order": 3, "rays": 3000, "scattering": 0 } } }\n' "$4" > "$WORK/$1/fd/a.ofdx"
+	cp "$WORK/$1/fd/a.ofd" "$WORK/$1/fd/a.ofdx" "$WORK/$1/ga/"
+	"$SOLVER" "$WORK/$1/fd" > /dev/null 2>&1 && "$GA_SOLVER" "$WORK/$1/ga" > /dev/null 2>&1
+}
+lm=$(printf '0 0 2\n5 0 3\n5 2 3\n3 2 3\n3 4 2\n0 4 3\n' | prism_mesh 0 2 '"role": 4|"role": 1|"role": 2|"role": 3')
+if lroom lr_fill '0 40 5|0 32 4|0 16 2' '1 3 5 2 4 0 2' '"fill": [ { "geometry": 1, "role": 3 } ]' &&
+   lroom lr_mesh '-0.125 42 5.125|-0.125 34 4.125|-0.125 18 2.125' '' "$lm"; then
+	same_wav "room mesh L FDTD" "$WORK/lr_fill/fd/rir_r1.wav" "$WORK/lr_mesh/fd/rir_r1.wav" "埋め草の室とビット一致"
+	a=$(grep -o '"image_sources": [0-9]*' "$WORK/lr_fill/ga/metadata.json" | tr -dc '0-9\n' | tr '\n' ' ')
+	b=$(grep -o '"image_sources": [0-9]*' "$WORK/lr_mesh/ga/metadata.json" | tr -dc '0-9\n' | tr '\n' ' ')
+	if [ -n "$a" ] && [ "$a" = "$b" ]; then
+		say_ok "room mesh L GA images" " (埋め草の室と同じ : $a)"
+	else
+		say_ng "room mesh L GA images" " (fill $a / mesh $b)"
+	fi
+	for _r in r1 r2 r3; do
+		dump "$WORK/lr_fill/ga/rir_$_r.wav" > "$WORK/lr_fill/$_r.txt"
+		dump "$WORK/lr_mesh/ga/rir_$_r.wav" > "$WORK/lr_mesh/$_r.txt"
+		rel_l2 "room mesh L GA $_r" "$WORK/lr_fill/$_r.txt" "$WORK/lr_mesh/$_r.txt" 1e-6
+	done
+else
+	say_ng "room mesh L" " (solver failed)"
+fi
+# 床に角錐台の台がある室 : 台を室の形としてメッシュで彫る = 直方体の室に、同じ材質の
+# 障害物 (shape 43) を置く。穴の開いた床と台形の面の中に反射点があるかの判定と、斜めの面・
+# 入り隅の遮蔽を、独立に書いてある障害物の側 (多角形の内外と凸多面体の交差) と突き合わせる。
+# 受音球の半径の既定は容積から決まる (普通の障害物は容積から引かない) ので、同じ値を書く
+pedestal() {   # pedestal <dir> <xyz のメッシュ範囲 "|" 区切り> <geometry 行 または ''> <acoustic のキー>
+	new_dir "$1"
+	{ printf 'OpenFDTD 4 2\ntitle = room with a pedestal\nxmesh = %s\nymesh = %s\nzmesh = %s\n' "${2%%|*}" "$(echo "$2" | cut -d'|' -f2)" "${2##*|}"
+	  if [ -n "$3" ]; then printf 'geometry = 1 %s\n' "$3"; fi
+	  printf 'feed = z 0.7 0.6 1.7 1 0 50\npoint = z 3.4 2.6 1.4 # r1\npoint = z 0.5 2.4 1.2 # r2\npoint = z 3.3 0.5 0.6 # r3\npoint = z 1.1 0.4 0.9 # r4\nend\n'; } > "$WORK/$1/a.ofd"
+	printf '{ "acoustic": { %s, "absorption": [ { "role": 1, "alpha": [0.15] }, { "role": 2, "alpha": [0.3] }, { "role": 3, "alpha": [0.3] }, { "role": 4, "alpha": [0.1] } ], "ga": { "image_order": 3, "rays": 3000, "receiver_radius_m": 0.3, "duration_s": 0.4, "scattering": 0 } } }\n' "$4" > "$WORK/$1/a.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2>&1 || return 1
+	for _r in r1 r2 r3 r4; do dump "$WORK/$1/rir_$_r.wav"; done > "$WORK/$1/r.txt"
+	grep -o '"image_sources": [0-9]*' "$WORK/$1/metadata.json" | tr -dc '0-9\n' | tr '\n' ' ' > "$WORK/$1/n.txt"
+}
+# 頂点は 0-3 床の隅、4-7 天井の隅、8-11 台の下端、12-15 台の上端 (どれも x+ へ回る順)
+pm=$(awk 'BEGIN { split("0 0 4 0 4 3 0 3", o, " "); split("1.2 0.9 2.6 0.9 2.6 2.1 1.2 2.1", p, " "); split("1.5 1.2 2.3 1.2 2.3 1.8 1.5 1.8", q, " ");
+	printf "\"room\": { \"mesh\": { \"vertices\": [";
+	for (k = 0; k < 4; k++) for (i = 1; i <= 4; i++)
+		printf "%s%s, %s, %s", (k || i > 1 ? ", " : ""), (k < 2) ? o[2*i-1] : (k == 2) ? p[2*i-1] : q[2*i-1],
+		       (k < 2) ? o[2*i] : (k == 2) ? p[2*i] : q[2*i], (k == 1) ? 2.5 : (k == 3) ? 0.8 : 0;
+	printf "], \"parts\": [ { \"role\": 4, \"triangles\": [12, 14, 13, 12, 15, 14";
+	for (i = 0; i < 4; i++) { j = (i + 1) % 4;
+		printf ", %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d", i, 8+j, j, i, 8+i, 8+j, 8+i, 12+j, 8+j, 8+i, 12+i, 12+j }
+	printf "] }, { \"role\": 1, \"triangles\": [4, 5, 6, 4, 6, 7] }, { \"role\": 2, \"triangles\": [";
+	for (i = 0; i < 4; i++) { j = (i + 1) % 4; printf "%s%d, %d, %d, %d, %d, %d", (i ? ", " : ""), i, j, 4+j, i, 4+j, 4+i }
+	printf "] } ] } }" }')
+if pedestal pd_obs '0 32 4|0 24 3|0 20 2.5' '43 0 0.8 1.9 1.5 1.4 1.2 0.8 0.6' '"obstacles": [ { "geometry": 1, "alpha": [0.1] } ]' &&
+   pedestal pd_mesh '-0.125 34 4.125|-0.125 26 3.125|-0.125 22 2.625' '' "$pm"; then
+	if [ -s "$WORK/pd_obs/n.txt" ] && cmp -s "$WORK/pd_obs/n.txt" "$WORK/pd_mesh/n.txt"; then
+		say_ok "room mesh pedestal images" " (障害物を置いた室と同じ : $(cat "$WORK/pd_obs/n.txt"))"
+	else
+		say_ng "room mesh pedestal images" " (obstacle $(cat "$WORK/pd_obs/n.txt") / mesh $(cat "$WORK/pd_mesh/n.txt"))"
+	fi
+	rel_l2 "room mesh pedestal GA" "$WORK/pd_obs/r.txt" "$WORK/pd_mesh/r.txt" 1e-6
+else
+	say_ng "room mesh pedestal" " (solver failed)"
+fi
+# 決定性 : 凹んだ室に衝立 (1 次回折) と拡散反射を入れて、1 / 4 スレッドと再実行
+for _s in "$SOLVER|fd|FDTD" "$GA_SOLVER|ga|GA"; do
+	_n="lr_scr/$(echo "$_s" | cut -d'|' -f2)"; new_dir "$_n"; d="$WORK/$_n"
+	awk '/^feed/ { print "geometry = 1 1 1.5 3.25 1.5 1.625 0 1.25" } { print }' "$WORK/lr_mesh/ga/a.ofd" > "$d/a.ofd"
+	sed 's/"scattering": 0/"scattering": 0.3, "diffraction": true/' "$WORK/lr_mesh/ga/a.ofdx" > "$d/a.ofdx"
+	if OMP_NUM_THREADS=1 "${_s%%|*}" "$d" > /dev/null 2>&1 && cp "$d/rir_r2.wav" "$d/t1.wav" &&
+	   OMP_NUM_THREADS=4 "${_s%%|*}" "$d" > /dev/null 2>&1 && cp "$d/rir_r2.wav" "$d/t4.wav" &&
+	   "${_s%%|*}" "$d" > /dev/null 2>&1 && cmp -s "$d/t1.wav" "$d/t4.wav" && cmp -s "$d/t1.wav" "$d/rir_r2.wav"; then
+		say_ok "room mesh determinism ${_s##*|}" " (1 / 4 スレッド・再実行がビット一致)"
+	else
+		say_ng "room mesh determinism ${_s##*|}"
+	fi
+done
+# 曲がった壁の反射 = 曲面鏡 : 音源 (壁から s = 6 m) と受音点 (r = 3 m) を同じ法線の上に
+# 置く。曲率半径 rho = 10 m の円筒面は E = 1/((4 pi)^2 (s + r) |s + r -+ 2 s r/rho|)、球面は
+# E = 1/(4 pi (s + r - 2 s r/rho))^2 (- は凹面、+ は凸面。導出は ga_convex.ofd)。5 度ごとに
+# 割った三角形を "smooth" にし、ほかの面は部位の alpha = 1 で消す。t = (s + r)/c +- 8 ms の
+# 2 乗和を比べ、±5 % (レイ 50 万本での実測は ±1 %)。平らな面なら E = 1/(4 pi 9)^2 =
+# 凹面の 0.6 倍・凸面の 1.4 倍・球面の 0.36 倍。頂点の法線の平均を誤ると、位置によって
+# ±15 % 揺れる
+curved() {   # curved <dir> <メッシュ範囲 "x|y|z"> <feed> <point> <mesh> <ga のキー>
+	new_dir "$1"
+	printf 'OpenFDTD 4 2\ntitle = curved wall\nxmesh = %s\nymesh = %s\nzmesh = %s\nfeed = z %s 1 0 50\npoint = z %s\nend\n' \
+	    "${2%%|*}" "$(echo "$2" | cut -d'|' -f2)" "${2##*|}" "$3" "$4" > "$WORK/$1/a.ofd"
+	printf '{ "acoustic": { "room": { %s }, "ga": { "scattering": 0, "air_absorption": false, "duration_s": 0.04, %s } } }\n' "$5" "$6" > "$WORK/$1/a.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2> "$WORK/$1/err.txt"
+}
+CV_ATTR='"role": 4, "alpha": [1]|"role": 1, "alpha": [1]|"role": 2, "alpha": [1]|"role": 3, "alpha": [0], "smooth": true'
+CV_GA='"image_order": 1, "rays": 500000, "receiver_radius_m": 0.75'
+cv_in=$(awk 'BEGIN { d = atan2(0, -1) / 180; print -2, -10 * sin(25 * d), 2;
+	for (i = -5; i < 5; i++) print 10 * cos(5 * i * d), 10 * sin(5 * i * d), 3;
+	print 10 * cos(25 * d), 10 * sin(25 * d), 2; print -2, 10 * sin(25 * d), 2 }' | prism_mesh 0 8 "$CV_ATTR")
+cv_out=$(awk 'BEGIN { d = atan2(0, -1) / 180; print 18, -10 * sin(25 * d), 2; print 18, 10 * sin(25 * d), 2;
+	for (i = 5; i > -5; i--) print 10 * cos(5 * i * d), 10 * sin(5 * i * d), 3;
+	print 10 * cos(25 * d), -10 * sin(25 * d), 2 }' | prism_mesh 0 8 "$CV_ATTR")
+cv_ball=$(ball_mesh 0 0 0 10 36 72 '"role": 1, "alpha": [0], "smooth": true|"role": 4, "alpha": [1]')
+ball_run() {   # ball_run <dir> <mesh> <ga のキー> : 半径 10 m の球 (音源と受音点は中心から 4 m と 7 m)
+	curved "$1" '-11 44 11|-11 44 11|-11 44 11' '2.8793 1.0480 2.5712' '5.0389 1.8340 4.4995' "$2" "$3"
+}
+curved cv_in '-3 28 11|-6 24 6|-1 20 9' '3.9982 0.1187 3.9' '6.9969 0.2077 3.9' "$cv_in" "$CV_GA" || true
+curved cv_out '8 22 19|-6 24 6|-1 20 9' '15.993 0.4747 3.9' '12.994 0.3857 3.9' "$cv_out" "$CV_GA" || true
+ball_run cv_ball "$cv_ball" "$CV_GA" || true
+for _c in 'cv_in|concave wall|48.6' 'cv_out|convex wall|113.4' 'cv_ball|dome|29.16'; do
+	_n=${_c%%|*}; _t=$(echo "$_c" | cut -d'|' -f2)
+	if [ -s "$WORK/$_n/rir.wav" ]; then
+		e=$(dump "$WORK/$_n/rir.wav" | awk '{ t = (NR - 1) / 48000 - 9 / 343; if (t > -0.008 && t < 0.008) s += $1 * $1 } END { printf "%.8e", s }')
+		chk "room mesh $_t" "$e" "$(awk -v p="$PI" -v q="${_c##*|}" 'BEGIN { printf "%.8e", 1 / (16 * p * p * q) }')" 0.05
+	else
+		say_ng "room mesh $_t" " (solver failed)"
+	fi
+done
+if [ -s "$WORK/cv_ball/metadata.json" ]; then
+	e=$(ball_vs 10 36 72)
+	chk "room mesh ball volume" "$(json_num "$WORK/cv_ball/metadata.json" volume_m3)" "${e% *}" 1e-6
+	chk "room mesh ball surface" "$(json_num "$WORK/cv_ball/metadata.json" surface_m2)" "${e#* }" 1e-6
+fi
+# 曲面を平らな面のまま渡すと像の候補が爆発する : image_order を下げて log と metadata に
+# 書く。"smooth" の付け忘れと、粗い smooth (隣との角度 > 10 度) にも warning。ちょうど
+# 10 度ごとに割った曲面には、丸めで超えても warning を出さない
+if ball_run cv_flat "$(ball_mesh 0 0 0 10 36 72 '"role": 1, "alpha": [0.1]|"role": 4, "alpha": [0.1]')" '"image_order": 3, "rays": 100' &&
+   ball_run cv_coarse "$(ball_mesh 0 0 0 10 12 24 '"role": 1, "smooth": true|"role": 4, "smooth": true')" '"rays": 100' &&
+   ball_run cv_ten "$(ball_mesh 0 0 0 10 18 36 '"role": 1, "smooth": true|"role": 4, "smooth": true')" '"rays": 100'; then
+	a=$(json_num "$WORK/cv_flat/metadata.json" image_order); b=$(json_num "$WORK/cv_flat/metadata.json" image_order_requested)
+	if [ "$a" -lt 3 ] && [ "$b" = 3 ] && grep -q "warning.*image_order" "$WORK/cv_flat/solver.log" &&
+	   grep -q 'warning.*"smooth": true' "$WORK/cv_flat/solver.log" && grep -q "warning.*too coarse" "$WORK/cv_coarse/solver.log" &&
+	   ! grep -q "too coarse" "$WORK/cv_ten/solver.log"; then
+		say_ok "room mesh warnings" " (image_order $b -> $a、smooth の付け忘れ、粗い曲面)"
+	else
+		say_ng "room mesh warnings" " (image_order $b -> $a)"
+	fi
+else
+	say_ng "room mesh warnings" " (solver failed)"
+fi
+# FDTD の共鳴 = ベッセル関数の閉形式 : 円柱の室 (半径 3 m、正 64 角形で断面積を円に合わせる、
+# 高さ 0.6 m、上下は剛) と球の室 (半径 2 m、体積を合わせる)。側面は alpha = 0.2 (zeta =
+# 17.944)。f = x c / (2 pi a)、x は J'_m の零点 1.84118 (m = 1)、3.05424 (2)、3.83171 (0) /
+# 球ベッセル j'_l の零点 2.08158 (l = 1)、3.34209 (2)、4.49341 (0)。減衰は壁の損失の 1 次の
+# 摂動で sigma = c/(a zeta) / (1 - m^2/x^2)、球は / (1 - l(l+1)/x^2)。0.1 s (球は 0.04 s)
+# ずらした 2 つの Hann 窓の DFT の比 (大きさ = exp(-sigma T)、位相の進み = 2 pi f T) を、
+# 受音点 6 つの最小 2 乗で求める。許容は周波数 ±2 %、減衰 ±5 % (格子の置き方を変えた実測は
+# -1.1..+0.1 %、-1.3..+1.8 %)。階段になった面積を補正しないと、減衰は +27..+56 %
+curvedfd() {   # curvedfd <dir> <x, y のセル数> <x, y [m]> <z のメッシュ範囲> <feed> <points "|" 区切り> <mesh>
+	new_dir "$1"
+	{ printf 'OpenFDTD 4 2\ntitle = curved room\nxmesh = 0 %d %s\nymesh = 0 %d %s\nzmesh = 0 %s\nfeed = z %s 1 0 50\n' "$2" "$3" "$2" "$3" "$4" "$5"
+	  echo "$6" | tr '|' '\n' | awk '{ print "point = z " $0 " # r" NR }'; echo end; } > "$WORK/$1/a.ofd"
+	printf '{ "acoustic": { "room": { %s } } }\n' "$7" > "$WORK/$1/a.ofdx"
+	"$SOLVER" "$WORK/$1" > /dev/null 2> "$WORK/$1/err.txt"
+}
+modal() {   # modal <名前> <dir> <窓の長さ [s]> <ずらし [s]> <"f sigma" の並び "|" 区切り>
+	for _r in rir.wav rir_r2.wav rir_r3.wav rir_r4.wav rir_r5.wav rir_r6.wav; do dump "$WORK/$2/$_r"; echo x; done |
+	awk -v lb="$1" -v fs="$(json_num "$WORK/$2/metadata.json" sample_rate)" -v tw="$3" -v hop="$4" -v tab="$5" '
+		function mx(a, b) { b = (b < 0) ? -b : b; return (b > a) ? b : a }
+		BEGIN { pi = atan2(0, -1); nm = split(tab, a, "|"); h = int(hop * fs + 0.5); n = int(tw * fs + 0.5); i0 = int(0.03 * fs);
+			for (k = 1; k <= nm; k++) { split(a[k], b, " "); f[k] = b[1]; sg[k] = b[2] } }
+		$1 == "x" {
+			for (k = 1; k <= nm; k++) { w = 2 * pi * f[k] / fs; p = q = u = v = 0;
+				for (i = 0; i < n; i++) { g = 0.5 - 0.5 * cos(2 * pi * (i + 0.5) / n); c = g * cos(w * i); s = g * sin(w * i);
+					p += c * x[i0 + i]; q -= s * x[i0 + i]; u += c * x[i0 + h + i]; v -= s * x[i0 + h + i] }
+				re[k] += u * p + v * q; im[k] += v * p - u * q; e[k] += p * p + q * q }
+			j = 0; next }
+		{ x[j++] = $1 }
+		END { T = h / fs;
+			for (k = 1; k <= nm; k++) { r = re[k] / e[k]; y = im[k] / e[k];
+				ph = atan2(y, r) - 2 * pi * f[k] * T; while (ph > pi) ph -= 2 * pi; while (ph < -pi) ph += 2 * pi;
+				df = 100 * ph / (2 * pi * T * f[k]); ds = 100 * (-log(sqrt(r * r + y * y)) / T / sg[k] - 1);
+				mf = mx(mf, df); ms = mx(ms, ds); lf = lf sprintf(" %+.2f", df); ls = ls sprintf(" %+.2f", ds) }
+			printf "%-26s df =%s %% -> %s (<= 2 %%)\n", lb " f", lf, (mf <= 2) ? "OK" : "NG";
+			printf "%-26s d =%s %% -> %s (<= 5 %%)\n", lb " decay", ls, (ms <= 5) ? "OK" : "NG";
+			exit (mf <= 2 && ms <= 5) ? 0 : 1 }' || status=1
+}
+cy=$(awk 'BEGIN { p = atan2(0, -1); n = 64; r = 3 * sqrt(2 * p / n / sin(2 * p / n));
+	for (i = 0; i < n; i++) print 3.2131 + r * cos(2 * p * (i + 0.5) / n), 3.1923 + r * sin(2 * p * (i + 0.5) / n), 2 }' |
+	prism_mesh 0.1 0.7 '"role": 4, "alpha": [0]|"role": 1, "alpha": [0]|"role": 2, "alpha": [0.2]')
+sp=$(ball_mesh 2.2131 2.1923 2.2049 "$(ball_vs 1 24 48 | awk -v p="$PI" '{ printf "%.17g", 2 * exp(log(4 * p / 3 / $1) / 3) }')" 24 48 '"role": 1, "alpha": [0.2]|"role": 4, "alpha": [0.2]')
+if curvedfd room_cyl 64 6.4 '8 0.8' '4.33 3.91 0.4' '1.3 4.0 0.4|3.6 1.0 0.4|5.3 2.0 0.4|2.5 2.3 0.4|3.4 3.35 0.4|2.1 5.3 0.4' "$cy" &&
+   curvedfd room_sph 44 4.4 '44 4.4' '2.95 2.69 2.58' '1.08 2.84 2.6|2.52 0.68 2.76|3.08 1.24 1.24|1.64 1.48 3.4|2.36 2.32 1.96|1.32 3.08 1.24' "$sp"; then
+	modal "room mesh cylinder" room_cyl 0.4 0.1 '33.5035 9.0376|55.5771 11.1547|69.7245 6.3716'
+	modal "room mesh sphere" room_sph 0.2 0.04 '56.8168 17.7507|91.2227 20.6500|122.6479 9.5574'
+else
+	say_ng "room mesh resonance" " (solver failed)"
+fi
+# 薄い仕切り : 2 cm の壁をはさむ 2 つの箱 (格子は 0.125 m)。FDTD は 1 セルより薄い壁を
+# 剛な面で閉じるので、隣の箱には音がまったく届かない。幾何音響も壁で遮られる
+tr2=$(awk 'BEGIN { split("0 1.49 0 1.5 0 1.25|1.51 3 0 1.5 0 1.25", b, "|"); printf "\"mesh\": { \"vertices\": [";
+	for (k = 1; k <= 2; k++) { split(b[k], q, " "); for (i = 0; i < 8; i++)
+		printf "%s%s, %s, %s", (k + i > 1 ? ", " : ""), q[1 + i % 2], q[3 + int(i / 2) % 2], q[5 + int(i / 4)] }
+	n = split("0 3 1 0 2 3 4 5 7 4 7 6 0 1 5 0 5 4 2 7 3 2 6 7 0 6 2 0 4 6 1 3 7 1 7 5", t, " ");
+	printf "], \"parts\": [ { \"role\": 2, \"triangles\": [";
+	for (k = 0; k < 2; k++) for (i = 1; i <= n; i++) printf "%s%d", (k + i > 1 ? ", " : ""), t[i] + 8 * k; printf "] } ] }" }')
+for _s in "$SOLVER|fd|FDTD" "$GA_SOLVER|ga|GA"; do
+	_t=${_s##*|}; _n="two_rooms/$(echo "$_s" | cut -d'|' -f2)"; new_dir "$_n"; d="$WORK/$_n"
+	printf 'OpenFDTD 4 2\ntitle = two rooms\nxmesh = -0.125 26 3.125\nymesh = -0.125 14 1.625\nzmesh = -0.125 12 1.375\nfeed = z 0.4 0.5 0.6 1 0 50\npoint = z 1.2 1.1 0.8 # r1\npoint = z 1.8 1.1 0.8 # r2\nend\n' > "$d/a.ofd"
+	printf '{ "acoustic": { "room": { %s }, "absorption": [ { "role": 2, "alpha": [0.3] } ], "ga": { "rays": 5000 } } }\n' "$tr2" > "$d/a.ofdx"
+	if "${_s%%|*}" "$d" > /dev/null 2> "$d/err.txt"; then
+		e=$(for _r in r1 r2; do dump "$d/rir_$_r.wav" | awk '{ s += $1 * $1 } END { printf "%.6e ", s }'; done)
+		if [ "$(echo "$e" | awk '{ print ($1 > 0 && $2 == 0) }')" = 1 ] && grep -q "warning.*2 separate spaces" "$d/solver.log" &&
+		   { [ "$_t" = GA ] || [ "$(json_num "$d/metadata.json" thin_wall_faces)" = 120 ]; }; then
+			say_ok "room mesh thin wall $_t" " (厚さ 2 cm の壁の向こうは 0、2 部屋の warning)"
+		else
+			say_ng "room mesh thin wall $_t" " (energy $e)"
+		fi
+	else
+		say_ng "room mesh thin wall $_t" " (solver failed)"
+	fi
+done
+# 異常系 : 両ソルバーとも理由を書いて非零終了し、rir.wav を作らない
+bad_room() {   # bad_room <名前> <理由に含まれる言葉> <acoustic.room のキー> [<.ofd を変える sed 式>]
+	_bad=''
+	for _s in "$SOLVER|fd" "$GA_SOLVER|ga"; do
+		_n="mb_bad_$1/${_s#*|}"; new_dir "$_n"; d="$WORK/$_n"
+		sed "${4:-}" "$WORK/mb_mesh_plain/fd/a.ofd" > "$d/a.ofd"
+		printf '{ "acoustic": { "room": { %s } } }\n' "$3" > "$d/a.ofdx"
+		if "${_s%|*}" "$d" > /dev/null 2> "$d/err.txt"; then _bad="$_bad ${_s#*|}: accepted;"
+		elif [ -f "$d/rir.wav" ] || ! grep -q "$2" "$d/err.txt"; then _bad="$_bad ${_s#*|}: $(cat "$d/err.txt");"; fi
+	done
+	if [ -z "$_bad" ]; then say_ok "room mesh bad $1" " (両ソルバーとも非零終了 : $2)"; else say_ng "room mesh bad $1" " ($_bad)"; fi
+}
+mbx() { printf "$1" | prism_mesh 0 2 '"role": 4|"role": 1|"role": 2|"role": 3'; }
+bad_room open 'mesh is not closed' "$(mbx '0 0 2\n3 0 3\n3 2.5 9\n0 2.5 3\n')"
+bad_room flipped 'not oriented consistently' "$(echo "$mb" | sed 's/\[0, 2, 1/[0, 1, 2/')"
+bad_room crossing 'surfaces cross each other' "$(mbx '0 0 2\n3 0 3\n0 2.5 2\n3 2.5 3\n')"
+bad_room source 'feed #1 .* outside the room mesh' "$mb" 's/^feed = z 0.69/feed = z -0.06/'
+bad_room receiver 'point #1 .* outside the room mesh' "$mb" 's/^point = z 2.31/point = z 3.06/'
+bad_room with-fill 'both "fill" and "mesh"' "$mb, \"fill\": [ { \"geometry\": 1, \"role\": 3 } ]"
+bad_room range 'at least one cell' "$mb" 's/^xmesh = -0.125 26 3.125/xmesh = 0 24 3/'
+bad_room index 'refers to vertex 99' "$(echo "$mb" | sed 's/\[0, 2, 1/[0, 99, 1/')"
+bad_room role 'needs "role"' "$(echo "$mb" | sed 's/"role": 3/"role": 7/')"
+bad_room type 'bad value' '"mesh": 5'
+bad_room too-many 'the limit is 200000' "$(awk 'BEGIN { printf "\"mesh\": { \"vertices\": [0, 0, 0, 1, 0, 0, 0, 1, 0], \"parts\": [ { \"role\": 2, \"triangles\": [0, 1, 2";
+	for (i = 0; i < 200000; i++) printf ", 0, 1, 2"; printf "] } ] }" }')"
 
 echo "--- (F) ga determinism (bit-identical reruns and thread invariance)"
 # 乱数生成器を使わない (レイ方向は球面フィボナッチ格子、拡散反射の抽選は

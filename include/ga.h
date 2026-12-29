@@ -130,6 +130,57 @@ typedef struct {
 	double mat_scatter[GA_NBAND]; /* 散乱係数 (バンド別。[0] < 0 = 室の既定) */
 } ga_geom_t;
 
+/* ── 三角形メッシュの室 (.ofdx acoustic.room.mesh — ADR-0019、ga_mesh.c) ──
+ * あれば、室の境界は .ofd のメッシュ範囲の直方体ではなくこのメッシュになる。
+ * 三角形の頂点は、読んだあと室の側から見て反時計回りにそろえる (法線 n は室の側) */
+#define GA_MESH_TRI_MAX    200000     /* 三角形の数の上限 */
+#define GA_MESH_VERT_MAX   600000     /* 頂点の数の上限 */
+#define GA_MESH_IMAGE_MAX  5.0e7      /* 1 組の音源・受音点で調べる像の候補の上限 (約 3 s) */
+
+typedef struct {                  /* 部位 : 材質と role を共有する三角形の組 */
+	char   name[GA_NAME_MAX];
+	int    role;                  /* 1 天井 / 2 側壁 / 3 後壁 / 4 床 (吸音表の行) */
+	int    smooth;                /* 1 = 曲面を平らな面で近似した部位 */
+	int    t0, nt;                /* 三角形の先頭と数 */
+	int    has_alpha, has_scat;   /* 0 = role の行の値を使う */
+	double alpha[GA_NBAND];
+	double scatter[GA_NBAND];
+	double area;                  /* [m^2] */
+	double maxbend;               /* smooth : 隣り合う面の角度の最大 [度] */
+	int    ncrease;               /* smooth : 角のまま残した折れ目の数 */
+	int    nbend;                 /* 平ら : 浅い角度で折れてつながる面の数 */
+} ga_mpart_t;
+
+typedef struct {                  /* 交差判定の木の節 (行きがけ順。左の子は次の節) */
+	double lo[3], hi[3];
+	int    start, count;          /* 葉 : ord[start .. start+count-1] */
+	int    right;                 /* 右の子 (-1 = 葉) */
+	int    axis;                  /* 分けた軸 (左の子が座標の小さい側) */
+} ga_mnode_t;
+
+typedef struct ga_mesh {
+	int         nv, nt, np;
+	double     *v;                /* 頂点 (3 * nv) [m] */
+	int        *t;                /* 三角形の頂点の番号 (3 * nt) */
+	int        *part;             /* 三角形 -> 部位 */
+	ga_mpart_t *pt;
+	double      lo[3], hi[3];     /* 外接箱 */
+	double      vol, stot;        /* 容積・表面積 (厳密) */
+	double     *n, *area;         /* 法線 (3 * nt)・面積 */
+	double     *vn;               /* smooth : 三角形の 3 頂点での法線 (9 * nt)、無ければ NULL */
+	int        *ord;              /* 木の葉に入る三角形の並び */
+	ga_mnode_t *node;
+	int         nnode;
+	int         convex;           /* 室が凸 (室の中の線分は壁に遮られない) */
+	int         ngrp;             /* 平らな反射面 (同じ平面でつながる三角形の組) の数 */
+	int        *grp;              /* 三角形 -> 組 (-1 = smooth / 面積 0) */
+	int        *gstart, *gtri;    /* 組 k の三角形 = gtri[gstart[k] .. gstart[k+1]-1] */
+	double     *gbox;             /* 組の外接箱 (6 * ngrp) */
+	int        *surf;             /* 三角形 -> surf[] の添字 */
+	int         order_req;        /* 下げる前の image_order (0 = 下げていない) */
+	long        nlost;            /* 面を見つけられずに失ったレイの数 */
+} ga_mesh_t;
+
 /* 反射面。鏡像法 (一般化された面集合による鏡像) と光線追跡が共通で使う。
  *   axis >= 0 : 軸平行の有限矩形 (室の 6 面と箱の障害物の 6 面)。鏡映は
  *               1 座標の反転、面内判定は残り 2 座標の範囲判定、入射角は
@@ -166,6 +217,12 @@ typedef struct {
 	int    suni;             /* 1 = 全バンド同値 */
 	int    wall;             /* 室壁なら GA_XM.. / 障害物面なら -1 */
 	int    geom;             /* 障害物番号 (0 起点) / 室壁なら -1 */
+	/* メッシュの室の面 (ga_mesh.c)。NULL なら室の 6 面か障害物の面。平らな面は
+	 * GA_SURF_PLANE で、範囲は多角形 v[] ではなく三角形の組 grp。smooth の部位は
+	 * GA_SURF_CURVED (材質だけを持つ 1 面) で grp = -1 */
+	const struct ga_mesh *mesh;
+	int    grp;
+	int    part;
 } ga_surf_t;
 
 /* 回折する稜線 1 本 (ga_diffr.c)。剛な楔 : 面 A の外向き法線 nA、稜線から
@@ -291,6 +348,7 @@ typedef struct {
 	double flo, fhi;                     /* 有効帯域 [Hz] */
 	double vol, area;                    /* 室容積 / 表面積 (埋め草を除いた室) */
 	int    nfill;                        /* 埋め草の数 (0 = 直方体の室) */
+	ga_mesh_t *mesh;                     /* 三角形メッシュの室 (NULL = 使わない) */
 
 	/* エコーグラム (nrecv * nbins * GA_NBAND) */
 	int     nbins;
@@ -350,6 +408,26 @@ double ga_zeta_from_alpha(double alpha_stat);   /* 逆問題 (zeta >= peak の�
 
 /* ga_room.c : 埋め草 (acoustic.room.fill) を除いた室の容積・表面積 */
 int ga_room_measure(ga_t *g, double swall[GA_NWALL]);
+
+/* ga_mesh.c : 三角形メッシュの室
+ *   ga_mesh_prepare  : 点検 (閉じているか・向き・突き抜け・.ofd の範囲) と前処理。
+ *                      g->vol / g->area を決める。1 = 使えない (理由は ga_err 済み)
+ *   ga_mesh_hit      : 室の中の点 p から向き d で最初に当たる三角形 (-1 = 無い)
+ *   ga_mesh_blocks   : 線分 a -> b が途中で室の外へ出るか
+ *   ga_mesh_inside   : 点が室の中か
+ *   ga_mesh_contains : 平面の上の点が反射面の組 grp の中か (辺を含む)
+ *   ga_mesh_distance : 点から最も近い面までの距離
+ *   ga_mesh_clip     : 線分のうち室の中にあって壁に載っていない区間 (回折の稜線用) */
+int    ga_mesh_prepare(ga_t *g);
+int    ga_mesh_hit(const ga_mesh_t *m, const double p[3], const double d[3],
+                   double *t, double fn[3], double hn[3]);
+int    ga_mesh_blocks(const ga_mesh_t *m, const double a[3], const double b[3]);
+int    ga_mesh_inside(const ga_mesh_t *m, const double p[3]);
+int    ga_mesh_contains(const ga_mesh_t *m, int grp, const double X[3]);
+double ga_mesh_distance(const ga_mesh_t *m, const double p[3]);
+int    ga_mesh_clip(const ga_mesh_t *m, const double p0[3], const double p1[3], double eps,
+                    double *out, int cap, int *nwall);
+void   ga_mesh_free(ga_t *g);
 
 /* ga_trace.c : 鏡像法 (早期反射) と光線追跡 (後期残響)
  *   ga_images : 音源 si (feedpos の添字) から受音点 r への可視な鏡像を
