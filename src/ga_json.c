@@ -236,6 +236,7 @@ int ga_write_metadata(ga_t *g)
 	if (g->diffraction && g->diffraction_order >= 3)
 		fprintf(fp, "  \"diffraction_reflections\": %d,\n", g->diffraction_refl);
 	fprintf(fp, "  \"diffraction_edges\": %d,\n", g->nedge);
+	fprintf(fp, "  \"diffraction_room_edges\": %d,\n", g->nedge_room);
 	fprintf(fp, "  \"diffraction_edges_on_walls\": %d,\n", g->nedge_wall);
 	/* 障害物の形状モデル (追加キー) : 全 shape を形状どおりに扱う
 	 * (ga_shape.c)。box = 軸平行の 6 面、polyhedron = 平面の凸多面体

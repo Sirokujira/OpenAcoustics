@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "1.0",
+  "acoustic": {
+    "absorption": [
+      {"enabled": true, "role": 1, "alpha": [1, 1, 1, 1, 1, 1]},
+      {"enabled": true, "role": 2, "alpha": [1, 1, 1, 1, 1, 1]},
+      {"enabled": true, "role": 3, "alpha": [1, 1, 1, 1, 1, 1]},
+      {"enabled": true, "role": 4, "alpha": [0, 0, 0, 0, 0, 0]}
+    ],
+    "obstacles": [ {"geometry": 1, "alpha": [1, 1, 1, 1, 1, 1]}, {"geometry": 2, "alpha": [1, 1, 1, 1, 1, 1]} ],
+    "room": { "mesh": {
+        "vertices": [ 0, 0, 0,
+                      6, 0, 0,
+                      6, 5, 0,
+                      0, 5, 0,
+                      0, 0, 4,
+                      6, 0, 4,
+                      6, 5, 4,
+                      0, 5, 4 ],
+        "parts": [
+        { "name": "rigid floor", "role": 4,
+          "triangles": [0, 2, 1, 0, 3, 2] },
+        { "name": "walls and ceiling", "role": 2,
+          "triangles": [4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7] } ] } },
+    "ga": {"image_order": 2, "rays": 100, "scattering": 0, "air_absorption": false, "duration_s": 0.05,
+           "receiver_radius_m": 0.3, "diffraction": true, "diffraction_order": 3,
+           "diffraction_between_obstacles": true, "diffraction_room_edges": true}
+  }
+}

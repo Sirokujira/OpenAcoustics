@@ -69,6 +69,7 @@
 #      室 = 軸に沿った室 (容積・表面積・像の数・早期反射・幾何音響のレベル ±0.2 dB /
 #      FDTD ±1.5 dB)、格子に載る直方体・L 字 = 同じ形の室 (FDTD はビット一致、幾何
 #      音響は 2 次回折を含めて 1e-6)、床に台を彫った室 = 台を障害物で置いた室 (1e-6)、
+#      室の稜線の回折 = GTD ±2%・連続性・相反性・同じ形の障害物 (傾けた室で 3 次まで ±1%)、
 #      曲がった壁とドームの反射 = 曲面鏡の閉形式 ±5%、
 #      円柱と球の共鳴 = ベッセル関数の閉形式 (周波数 ±2%、減衰 ±5%)、1 セルより薄い
 #      壁が音を通さない、決定性、null = キーなし、warning、不正な指定は非零終了
@@ -2767,12 +2768,12 @@ fi
 # 障害物 (shape 43) を置く。穴の開いた床と台形の面の中に反射点があるかの判定と、斜めの面・
 # 入り隅の遮蔽を、独立に書いてある障害物の側 (多角形の内外と凸多面体の交差) と突き合わせる。
 # 受音球の半径の既定は容積から決まる (普通の障害物は容積から引かない) ので、同じ値を書く
-pedestal() {   # pedestal <dir> <xyz のメッシュ範囲 "|" 区切り> <geometry 行 または ''> <acoustic のキー>
+pedestal() {   # pedestal <dir> <xyz のメッシュ範囲 "|" 区切り> <geometry 行 または ''> <acoustic のキー> [<ga の追加キー>]
 	new_dir "$1"
 	{ printf 'OpenFDTD 4 2\ntitle = room with a pedestal\nxmesh = %s\nymesh = %s\nzmesh = %s\n' "${2%%|*}" "$(echo "$2" | cut -d'|' -f2)" "${2##*|}"
 	  if [ -n "$3" ]; then printf 'geometry = 1 %s\n' "$3"; fi
 	  printf 'feed = z 0.7 0.6 1.7 1 0 50\npoint = z 3.4 2.6 1.4 # r1\npoint = z 0.5 2.4 1.2 # r2\npoint = z 3.3 0.5 0.6 # r3\npoint = z 1.1 0.4 0.9 # r4\nend\n'; } > "$WORK/$1/a.ofd"
-	printf '{ "acoustic": { %s, "absorption": [ { "role": 1, "alpha": [0.15] }, { "role": 2, "alpha": [0.3] }, { "role": 3, "alpha": [0.3] }, { "role": 4, "alpha": [0.1] } ], "ga": { "image_order": 3, "rays": 3000, "receiver_radius_m": 0.3, "duration_s": 0.4, "scattering": 0 } } }\n' "$4" > "$WORK/$1/a.ofdx"
+	printf '{ "acoustic": { %s, "absorption": [ { "role": 1, "alpha": [0.15] }, { "role": 2, "alpha": [0.3] }, { "role": 3, "alpha": [0.3] }, { "role": 4, "alpha": [0.1] } ], "ga": { "image_order": 3, "rays": 3000, "receiver_radius_m": 0.3, "duration_s": 0.4, "scattering": 0%s } } }\n' "$4" "${5:-}" > "$WORK/$1/a.ofdx"
 	"$GA_SOLVER" "$WORK/$1" > /dev/null 2>&1 || return 1
 	for _r in r1 r2 r3 r4; do dump "$WORK/$1/rir_$_r.wav"; done > "$WORK/$1/r.txt"
 	grep -o '"image_sources": [0-9]*' "$WORK/$1/metadata.json" | tr -dc '0-9\n' | tr '\n' ' ' > "$WORK/$1/n.txt"
@@ -2799,6 +2800,84 @@ if pedestal pd_obs '0 32 4|0 24 3|0 20 2.5' '43 0 0.8 1.9 1.5 1.4 1.2 0.8 0.6' '
 	rel_l2 "room mesh pedestal GA" "$WORK/pd_obs/r.txt" "$WORK/pd_mesh/r.txt" 1e-6
 else
 	say_ng "room mesh pedestal" " (solver failed)"
+fi
+# 室の稜線での回折 (acoustic.ga.diffraction_room_edges)。導出は room_edge.ofd / room_edge2.ofd
+edge_var() {   # edge_var <dir> <元のケース> <ofd の sed 式> <ofdx の sed 式>
+	new_dir "$1"
+	sed "$3" "$SRC/$2.ofd" > "$WORK/$1/a.ofd"; sed "$4" "$SRC/$2.ofdx" > "$WORK/$1/a.ofdx"
+	"$GA_SOLVER" "$WORK/$1" > /dev/null 2> "$WORK/$1/err.txt"
+}
+ga_run room_edge room_edge.ofd room_edge.ofdx && {
+	d="$WORK/room_edge"
+	for _r in deep lit shadow; do dump "$d/rir_$_r.wav" > "$d/$_r.txt"; done
+	for f in 1000 2000 4000; do
+		chk "room edge GTD $f Hz" "$(ga_mag "$d/deep.txt" $f)" "$(gtd_mag 2 30 3 255 270 $f)" 0.02
+	done
+	for f in 500 4000; do
+		chk "room edge continuity $f Hz" "$(ga_mag "$d/shadow.txt" $f)" "$(ga_mag "$d/lit.txt" $f)" 0.02
+	done
+	chk "room edge count" "$(json_num "$d/metadata.json" diffraction_room_edges)" 1 0
+	if edge_var re_swap room_edge 's/^feed = z 10.267949192 13.000000000/feed = z 12.776457135 9.102222521/; s/^point = z 12.776457135 9.102222521/point = z 10.267949192 13.000000000/' ''; then
+		dump "$WORK/re_swap/rir_deep.wav" > "$WORK/re_swap/r.txt"
+		rel_l2 "room edge reciprocity" "$d/deep.txt" "$WORK/re_swap/r.txt" 1e-6
+	else
+		say_ng "room edge reciprocity" " (solver failed)"
+	fi
+	# 既定 : キーを省略すると、false と同じ = 回折の指定が無いのと同じ (角の影は無音)
+	if edge_var re_none room_edge '' 's/, "diffraction_room_edges": true//' &&
+	   edge_var re_false room_edge '' 's/"diffraction_room_edges": true/"diffraction_room_edges": false/' &&
+	   edge_var re_off room_edge '' 's/"diffraction": true/"diffraction": false/' &&
+	   cmp -s "$WORK/re_none/rir_lit.wav" "$WORK/re_false/rir_lit.wav" &&
+	   cmp -s "$WORK/re_none/rir_lit.wav" "$WORK/re_off/rir_lit.wav" &&
+	   grep -q "point #1 received no energy" "$WORK/re_none/solver.log" &&
+	   grep -q "warning: acoustic.ga.diffraction_room_edges needs diffraction = true" "$WORK/re_off/solver.log"; then
+		say_ok "room edge opt-in" " (省略 = false = 回折なし、ビット一致)"
+	else
+		say_ng "room edge opt-in"
+	fi
+}
+ga_run room_edge2 room_edge2.ofd room_edge2.ofdx && ga_run room_edge2_box room_edge2_box.ofd room_edge2_box.ofdx && {
+	d="$WORK/room_edge2"; e="$WORK/room_edge2_box"
+	chk "room edge 2 count" "$(json_num "$d/metadata.json" diffraction_room_edges)" 16 0
+	for _r in r1 r2; do
+		dump "$d/rir_$_r.wav" > "$d/$_r.txt"; dump "$e/rir_$_r.wav" > "$e/$_r.txt"
+		for f in 125 500 2000 4000; do
+			chk "room edge 2 $_r $f Hz" "$(ga_mag "$d/$_r.txt" $f)" "$(ga_mag "$e/$_r.txt" $f)" 0.01
+		done
+	done
+	if edge_var re2_swap room_edge2 's/^feed = z 2.357075192 3.107706747 2.664965565/feed = z 6.299417444 5.379210026 2.944626813/; s/^point = z 6.299417444 5.379210026 2.944626813/point = z 2.357075192 3.107706747 2.664965565/; /# r2$/d' '' &&
+	   dump "$WORK/re2_swap/rir_r1.wav" > "$WORK/re2_swap/r.txt"; then
+		# 3 次は刻みが音源側と受音点側で対称でないので、丸めの幅では一致しない
+		# (障害物で置いた同じ形でも 2.3e-4。2 次までは 1e-16)。1e-3 = 0.01 dB
+		rel_l2 "room edge 2 reciprocity" "$d/r1.txt" "$WORK/re2_swap/r.txt" 1e-3
+	else
+		say_ng "room edge 2 reciprocity" " (solver failed)"
+	fi
+	cp "$d/rir_r2.wav" "$d/first.wav"
+	if OMP_NUM_THREADS=1 "$GA_SOLVER" "$d" > /dev/null 2>&1 && cmp -s "$d/first.wav" "$d/rir_r2.wav" &&
+	   OMP_NUM_THREADS=4 "$GA_SOLVER" "$d" > /dev/null 2>&1 && cmp -s "$d/first.wav" "$d/rir_r2.wav"; then
+		say_ok "room edge 2 determinism" " (1 / 4 スレッド・再実行がビット一致)"
+	else
+		say_ng "room edge 2 determinism"
+	fi
+}
+# 斜めの面 (角錐台の台) と、壁・床・台の面での反射を前後に含む 1 次回折 : 台を彫った室 =
+# 同じ直方体のメッシュの室に台を障害物で置いたもの (どちらもキーは true — 位置の微小な
+# ずらしを同じにするため)。台の稜線は 8 本。床との凹んだ角は 180 度 / 整数でないので log に出る
+pb=$(printf '0 0 2\n4 0 2\n4 3 2\n0 3 2\n' | prism_mesh 0 2.5 '"role": 4|"role": 1|"role": 2')
+pr='-0.125 34 4.125|-0.125 26 3.125|-0.125 22 2.625'
+pk=', "diffraction": true, "diffraction_room_edges": true'
+if pedestal pd_dobs "$pr" '43 0 0.8 1.9 1.5 1.4 1.2 0.8 0.6' "\"room\": { $pb }, \"obstacles\": [ { \"geometry\": 1, \"alpha\": [0.1] } ]" "$pk" &&
+   pedestal pd_dmesh "$pr" '' "$pm" "$pk" && pedestal pd_dnone "$pr" '' "$pm" ', "diffraction": true'; then
+	chk "room edge pedestal count" "$(json_num "$WORK/pd_dmesh/metadata.json" diffraction_room_edges)" 8 0
+	rel_l2 "room edge pedestal GA" "$WORK/pd_dobs/r.txt" "$WORK/pd_dmesh/r.txt" 1e-5
+	if grep -q "4 inner corner(s) of the room mesh" "$WORK/pd_dmesh/solver.log" && cmp -s "$WORK/pd_dnone/r.txt" "$WORK/pd_mesh/r.txt"; then
+		say_ok "room edge pedestal log" " (対象外の凹んだ角を数える。キー無しは回折なしと同じ)"
+	else
+		say_ng "room edge pedestal log"
+	fi
+else
+	say_ng "room edge pedestal" " (solver failed)"
 fi
 # 決定性 : 凹んだ室に衝立 (1 次回折) と拡散反射を入れて、1 / 4 スレッドと再実行
 for _s in "$SOLVER|fd|FDTD" "$GA_SOLVER|ga|GA"; do

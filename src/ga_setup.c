@@ -877,6 +877,9 @@ int ga_setup(ga_t *g)
 		}
 		if (ga_diffr_prepare(g)) return 1;
 	}
+	if (g->diffraction_room && !(g->diffraction && g->mesh))
+		ga_log(g, "warning: acoustic.ga.diffraction_room_edges needs %s and has no effect",
+		       g->diffraction ? "a triangle-mesh room (acoustic.room.mesh)" : "diffraction = true");
 
 	{
 		double smean = 0.0;

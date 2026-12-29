@@ -986,6 +986,108 @@ static int check_range(ga_t *g)
 	return 0;
 }
 
+/* ── 回折する稜線 (ga_diffr.c) ── */
+
+static int ridge_cmp(const void *x, const void *y)
+{
+	const ga_ridge_t *p = (const ga_ridge_t *)x, *q = (const ga_ridge_t *)y;
+	if (p->gA != q->gA) return (p->gA < q->gA) ? -1 : 1;
+	if (p->gB != q->gB) return (p->gB < q->gB) ? -1 : 1;
+	if (p->a != q->a) return (p->a < q->a) ? -1 : 1;
+	return (p->b > q->b) - (p->b < q->b);
+}
+
+/* 面の法線 : 平らな組は最も大きい三角形のもの (細い三角形の法線は丸めで決まる) */
+static const double *face_normal(const ga_mesh_t *m, int t)
+{
+	return m->n + 3 * (size_t)(m->grp[t] >= 0 ? m->gtri[m->gstart[m->grp[t]]] : t);
+}
+
+/* 辺 r の続き q (同じ 2 面の間で、r の終点から始まる) を 1 本にできるか */
+static int ridge_joins(const ga_ridge_t *r, const ga_ridge_t *q)
+{
+	if (r->gA < 0 || r->gB < 0 || r->gA != q->gA || r->gB != q->gB || r->b != q->a || r->a == q->b)
+		return 0;
+	return seg_dist2(r->p1, r->p0, q->p1) <= GA_MESH_PLANE * GA_MESH_PLANE;
+}
+
+int ga_mesh_ridges(const ga_mesh_t *m, ga_ridge_t **out, int *n, int *nodd, int *nbad)
+{
+	const double cr = cos(GA_MESH_CREASE * GA_PI / 180.0);
+	ga_ridge_t *r = NULL;
+	int i, j, k, no = 0, cap = 0, again;
+	*out = NULL;
+	*n = *nodd = *nbad = 0;
+	for (i = 0; i < 3 * m->nt; i++) {
+		const int t = i / 3, a = m->t[i], b = m->t[3 * t + (i % 3 + 1) % 3], u = m->nb[i];
+		const double *nA, *nB;
+		double e[3], tB[3], l, c, down;
+		ga_ridge_t *q;
+		if (a == b || m->area[t] < GA_MESH_AMIN) continue;
+		if (u < 0 || m->area[u] < GA_MESH_AMIN) { (*nbad)++; continue; }
+		if (u < t || (m->grp[t] >= 0 && m->grp[t] == m->grp[u])) continue;
+		nA = face_normal(m, t);
+		nB = face_normal(m, u);
+		c = mdot(nA, nB);
+		if (c > cos(0.1 * GA_PI / 180.0)) continue;            /* ほぼ同じ平面 */
+		/* 曲面の部位は、30 度を超える折れ目だけが角 (反射の法線の平均と同じ規則) */
+		if (c >= cr && (m->grp[t] < 0 || m->grp[u] < 0)) continue;
+		for (k = 0; k < 3; k++) e[k] = m->v[3 * (size_t)a + k] - m->v[3 * (size_t)b + k];
+		l = sqrt(mdot(e, e));
+		if (!(l > 0.0)) continue;
+		mcross(nB, e, tB);                                     /* 面 B の中へ向かう */
+		down = mdot(tB, nA) / l;
+		if (down >= 0.0) {                                     /* 凹んだ角 : 180 度 / 整数なら回折しない */
+			const double x = GA_PI / (GA_PI - acos((c < -1.0) ? -1.0 : c));
+			if (fabs(x - floor(x + 0.5)) > 1e-3) (*nodd)++;
+			continue;
+		}
+		if (no >= cap) {
+			const int nc = cap ? 2 * cap : 64;
+			ga_ridge_t *x = (ga_ridge_t *)realloc(r, (size_t)nc * sizeof(ga_ridge_t));
+			if (!x) { free(r); return 1; }
+			r = x;
+			cap = nc;
+		}
+		q = &r[no++];
+		{       /* 面の番号の小さい方を A にそろえる (分かれた辺をつなぐため) */
+			const int sw = m->grp[u] < m->grp[t];
+			const int p = sw ? b : a, s = sw ? a : b;
+			q->a = p;
+			q->b = s;
+			q->gA = m->grp[sw ? u : t];
+			q->gB = m->grp[sw ? t : u];
+			memcpy(q->p0, m->v + 3 * (size_t)p, sizeof(q->p0));
+			memcpy(q->p1, m->v + 3 * (size_t)s, sizeof(q->p1));
+			memcpy(q->nA, sw ? nB : nA, sizeof(q->nA));
+			memcpy(q->nB, sw ? nA : nB, sizeof(q->nB));
+		}
+	}
+	/* 三角形の分割で切れた、まっすぐな辺をつなぐ */
+	if (no > 0) qsort(r, (size_t)no, sizeof(ga_ridge_t), ridge_cmp);
+	for (i = 0; i < no; i++) {
+		if (r[i].a < 0) continue;
+		do {
+			again = 0;
+			for (j = 0; j < no; j++) {
+				if (r[j].gA != r[i].gA || r[j].gB != r[i].gB) {
+					if (r[j].gA > r[i].gA) break;
+					continue;
+				}
+				if (j == i || r[j].a < 0 || !ridge_joins(&r[i], &r[j])) continue;
+				r[i].b = r[j].b;
+				memcpy(r[i].p1, r[j].p1, sizeof(r[i].p1));
+				r[j].a = -1;
+				again = 1;
+			}
+		} while (again);
+	}
+	for (i = 0, j = 0; i < no; i++) if (r[i].a >= 0) r[j++] = r[i];
+	*out = r;
+	*n = j;
+	return 0;
+}
+
 int ga_mesh_prepare(ga_t *g)
 {
 	ga_mesh_t *m = g->mesh;
@@ -1000,7 +1102,7 @@ int ga_mesh_prepare(ga_t *g)
 	m->ord = (int *)malloc(nt * sizeof(int));
 	m->surf = (int *)calloc(nt, sizeof(int));
 	m->node = (ga_mnode_t *)malloc(2 * nt * sizeof(ga_mnode_t));
-	nb = (int *)malloc(3 * nt * sizeof(int));
+	nb = m->nb = (int *)malloc(3 * nt * sizeof(int));
 	uf = (int *)malloc(nt * sizeof(int));
 	cen = (double *)malloc(3 * nt * sizeof(double));
 	so = (mord_t *)malloc(nt * sizeof(mord_t));
@@ -1083,7 +1185,6 @@ int ga_mesh_prepare(ga_t *g)
 	}
 	rc = 0;
 done:
-	free(nb);
 	free(uf);
 	free(cen);
 	free(so);
@@ -1108,6 +1209,7 @@ void ga_mesh_free(ga_t *g)
 	free(m->gtri);
 	free(m->gbox);
 	free(m->surf);
+	free(m->nb);
 	free(m);
 	g->mesh = NULL;
 }
