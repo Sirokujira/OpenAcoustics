@@ -21,7 +21,8 @@
  *          air_absorption, receiver_radius_m, duration_s, scattering,
  *          angle_dependent_absorption, obstacles, diffraction,
  *          diffraction_order, diffraction_between_obstacles,
- *          diffraction_reflections, diffraction_room_edges }
+ *          diffraction_reflections, diffraction_room_edges,
+ *          diffraction_absorption }
  *       幾何音響ソルバー固有の設定。すべて省略可 (省略時は既定値)。
  *
  *   feeds / obstacles / room など
@@ -1037,6 +1038,11 @@ static int parse_ga(ga_t *g, js_t *j)
 			 * 既定 false。効かない指定は setup が warning を出す */
 			if (jbool(j, &bv)) return 1;
 			g->diffraction_room = bv;
+		}
+		else if (!strcmp(key, "diffraction_absorption")) {
+			/* 稜線の面の吸音を回折に入れる。既定 false = 剛な楔 */
+			if (jbool(j, &bv)) return 1;
+			g->diffraction_abs = bv;
 		}
 		else if (!strcmp(key, "diffraction_order")) {
 			/* 回折の次数 : 1 (既定) = 稜線 1 本、2 = 同じ障害物の面で

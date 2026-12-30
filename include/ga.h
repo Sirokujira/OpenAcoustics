@@ -239,6 +239,8 @@ typedef struct {
 	double thw, nu;
 	int    geom;              /* 障害物番号 (0 起点)、-1 = メッシュの室の稜線 */
 	double tol;               /* 同じ平面とみなすずれ [m] (室の稜線だけ。障害物は 0) */
+	int    sf[2];             /* 面 A・B の材質を持つ surf[] の添字 */
+	double wd[2];             /* 面 A・B の、稜線に直交する向きの幅 [m] */
 	int    co[2], nco[2];     /* 室の稜線 : 面 A・B の平面に載る他の稜線 = edge_co[co .. co+nco-1] */
 } ga_edge_t;
 
@@ -249,6 +251,7 @@ typedef struct {
 	double nA[3], nB[3];      /* 2 面の法線 (室の側) */
 	int    a, b;              /* 頂点の番号 */
 	int    gA, gB;            /* 平らな面の組 (-1 = smooth の部位) */
+	int    tA, tB;            /* 面 A・B の三角形 (つないだ辺では最初の辺のもの) */
 } ga_ridge_t;
 
 typedef struct {
@@ -345,6 +348,8 @@ typedef struct {
 	                                      * acoustic.ga.diffraction_reflections) */
 	int        diffraction_room;         /* 1 = メッシュの室の稜線でも回折する (既定 0。
 	                                      * acoustic.ga.diffraction_room_edges) */
+	int        diffraction_abs;          /* 1 = 回折に面の吸音を入れる (既定 0 = 剛な楔。
+	                                      * acoustic.ga.diffraction_absorption) */
 	ga_edge_t *edge;
 	int        nedge;
 	int        nedge_room;               /* そのうち室の稜線 (edge[] の末尾) */

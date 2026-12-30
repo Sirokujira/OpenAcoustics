@@ -1085,6 +1085,8 @@ int ga_mesh_ridges(const ga_mesh_t *m, ga_ridge_t **out, int *n, int *nodd, int 
 			q->b = s;
 			q->gA = m->grp[sw ? u : t];
 			q->gB = m->grp[sw ? t : u];
+			q->tA = sw ? u : t;
+			q->tB = sw ? t : u;
 			memcpy(q->p0, m->v + 3 * (size_t)p, sizeof(q->p0));
 			memcpy(q->p1, m->v + 3 * (size_t)s, sizeof(q->p1));
 			memcpy(q->nA, sw ? nB : nA, sizeof(q->nA));

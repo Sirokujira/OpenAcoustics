@@ -235,6 +235,8 @@ int ga_write_metadata(ga_t *g)
 	        (g->diffraction && g->diffraction_order >= 2 && g->diffraction_gap) ? "true" : "false");
 	if (g->diffraction && g->diffraction_order >= 3)
 		fprintf(fp, "  \"diffraction_reflections\": %d,\n", g->diffraction_refl);
+	fprintf(fp, "  \"diffraction_absorption\": %s,\n",
+	        (g->diffraction && g->diffraction_abs) ? "true" : "false");
 	fprintf(fp, "  \"diffraction_edges\": %d,\n", g->nedge);
 	fprintf(fp, "  \"diffraction_room_edges\": %d,\n", g->nedge_room);
 	fprintf(fp, "  \"diffraction_edges_on_walls\": %d,\n", g->nedge_wall);
