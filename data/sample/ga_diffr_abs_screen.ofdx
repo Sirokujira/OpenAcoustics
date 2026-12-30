@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "1.0",
+  "acoustic": {
+    "absorption": [
+      { "enabled": true, "role": 1, "name": "Ceiling",  "alpha": [1, 1, 1, 1, 1, 1] },
+      { "enabled": true, "role": 2, "name": "SideWall", "alpha": [1, 1, 1, 1, 1, 1] },
+      { "enabled": true, "role": 3, "name": "RearWall", "alpha": [1, 1, 1, 1, 1, 1] },
+      { "enabled": true, "role": 4, "name": "Floor",    "alpha": [1, 1, 1, 1, 1, 1] }
+    ],
+    "angle_dependent_absorption": true,
+    "obstacles": [
+      { "geometry": 2, "alpha": [0.6, 0.6, 0.6, 0.6, 0.6, 0.6] },
+      { "geometry": 1, "alpha": [0.6, 0.6, 0.6, 0.6, 0.6, 0.6] }
+    ],
+    "ga": {
+      "image_order": 1,
+      "rays": 100,
+      "scattering": 0,
+      "air_absorption": false,
+      "duration_s": 0.1,
+      "diffraction": true,
+      "diffraction_order": 3,
+      "diffraction_reflections": 0,
+      "diffraction_between_obstacles": true,
+      "diffraction_absorption": true
+    }
+  }
+}

@@ -28,7 +28,7 @@ WAV / JSON / FFT は自前実装 — 追加しないこと)。
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"        # bin/ に 2 本できる
 
-# 検証 : 解析解との比較 395 判定 (FDTD 129 + 幾何音響 254 + 両方 12)。1 本のスクリプトが
+# 検証 : 解析解との比較 417 判定 (FDTD 129 + 幾何音響 276 + 両方 12)。1 本のスクリプトが
 # 両ソルバーを判定する (第 3 引数を省略すると実行ファイル名の fdtd -> ga
 # 置換で幾何音響側を探すので、CI の呼び出しは変えなくてよい)
 sh data/sample/acoustic_check.sh "$PWD/bin/ofdx_acoustic_fdtd" /tmp/ac-check
@@ -40,7 +40,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 ./bin/ofdx_acoustic_ga /tmp/ga-hall && grep "normal end" /tmp/ga-hall/solver.log
 ```
 
-「ビルドが通る」は合格条件ではない。**395 判定すべて OK でなければ完了ではない**
+「ビルドが通る」は合格条件ではない。**417 判定すべて OK でなければ完了ではない**
 (この検証群が物理と契約の番人になっている)。バイナリは `bin/` に出る
 (CMakeLists が固定)。sanitize ビルド (CI と同じ ASan+UBSan) も `bin/` を
 上書きするので、検証後は Release を作り直すこと。
@@ -380,6 +380,21 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    `tol`、平行に近い稜線は向きをそろえる、鎖の節で影・反射の境界に丸めの幅で載る
    項は 0 (`atol`)、位置のずらしは 0.1 mm。番人は (R) の room edge — GTD、連続性、
    相反性、同じ形の障害物との一致 (傾けて丸めた室・斜めの面)。
+15c. **回折への面の吸音は `acoustic.ga.diffraction_absorption`** (既定 false = 剛な楔で
+   ビット一致。1 次〜4 次と室の稜線の全部に効く)。beta の 4 項に重みを掛ける
+   (`wedge_weight` : 直接の影の境界 1、反対側の影の境界 R_A R_B、面 A / B の反射の境界
+   R_A / R_B)。影の境界で 1、反射の境界で鏡像法の R になるので連続性が残る — どれか
+   1 つを変えると跳ぶ。面に沿う区間 (2 次以上) は R を掛けず (両側の楔でその面を
+   `hard`)、`graze_loss` = sqrt|F| (F = 地表面の伝搬の減衰関数、バンドの中心で評価) を
+   1 回掛ける。面すれすれの点には球面波の補正 (`mat_refl` の Q) が要る : 平面波の R は
+   すれすれで -1 になり、衝立の少し上の音源で回折が最大 18 dB 消えすぎる。sqrt と、
+   面の長さによる指数 (短い衝立 sqrt F 〜 長い面 F) は 2 次元の波動計算に合わせた
+   **経験式** — 理論値と書かない。形の計算 (可視性・時間への配り) は全バンドで共有し、
+   値だけバンドの組ごとに持つ (`dif_bands_t`。剛なバンドは 1 組にまとまるので、
+   吸音 0 は剛とビット一致)。3 次・4 次はバンドが使う周波数だけ計算し、残りは
+   隣の組のスペクトルに比例させて埋める (`chain_fill` — 一定値で延ばすと 1〜2 dB
+   狂う)。散乱係数は重みに入れない。番人は (O) の diffr absorb — インピーダンス楔の
+   厳密解 (Malyuzhinets)、2 次元の波動計算、連続性、相反性、ビット一致。
 
 ## 移植性の絶対規則 (OpenPEEC portability.md を踏襲 — MSVC で実際に踏んだもの)
 
@@ -429,6 +444,7 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
 - 幾何音響で未対応のもの (室のメッシュの凹んだ角 (180 度 / 整数でないもの) での回折・閉じていない形や厚さ 0 の板の室
   (直方体でない室は `acoustic.room.fill` と `acoustic.room.mesh` で対応済み)・5 次以上の回折・平行でない稜線の 3 次以上の回折・障害物の面や
   壁での合わせて 2 回以上の反射を稜線の片側に含む回折・
+  回折の中での散乱 (吸音は `diffraction_absorption` で対応済み)・
   1 次を超える音源の指向性) は
   ReadMe の「幾何音響の制約」に書いてある。音源ごとのゲイン・遅延・指向性は
   `.ofdx` の `acoustic.feeds[]` で対応済み (ADR-0010 Decision 7 / ADR-0014 —

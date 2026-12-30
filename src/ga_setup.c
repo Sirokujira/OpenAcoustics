@@ -870,7 +870,8 @@ int ga_setup(ga_t *g)
 
 	/* ── 1 次エッジ回折 (opt-in) : 稜線の抽出と広帯域の作業列 ── */
 	if (g->diffraction) {
-		g->dif = (double *)calloc((size_t)ga_dif_threads() * g->nsamples, sizeof(double));
+		g->dif = (double *)calloc((size_t)ga_dif_threads() * g->nsamples
+		                          * (g->diffraction_abs ? GA_NBAND : 1), sizeof(double));
 		if (!g->dif) {
 			ga_err(g, "out of memory (diffraction work array)");
 			return 1;
@@ -880,6 +881,9 @@ int ga_setup(ga_t *g)
 	if (g->diffraction_room && !(g->diffraction && g->mesh))
 		ga_log(g, "warning: acoustic.ga.diffraction_room_edges needs %s and has no effect",
 		       g->diffraction ? "a triangle-mesh room (acoustic.room.mesh)" : "diffraction = true");
+	if (g->diffraction_abs && !g->diffraction)
+		ga_log(g, "warning: acoustic.ga.diffraction_absorption needs diffraction = true "
+		       "and has no effect");
 
 	{
 		double smean = 0.0;

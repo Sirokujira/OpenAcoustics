@@ -2501,6 +2501,90 @@ else
 	say_ng "gap reflector end" " (solver failed)"
 fi
 
+# 面の吸音を入れた回折 (acoustic.ga.diffraction_absorption)。期待値はインピーダンス楔の
+# 厳密解と 2 次元の波動計算 — 導出は ga_diffr_abs.ofd / ga_diffr_abs_screen.ofd
+abs_run() {   # abs_run <case> <元のケース> <ofd の sed 式> <ofdx の sed 式>
+	d2_run "$1" "$2" "$3" "$4" && dump "$WORK/$1/rir.wav" > "$WORK/$1/r.txt"
+}
+abs_db() {   # abs_db <label> <吸音ありの波形> <剛の波形> <f> <期待値 dB> <許容 dB>
+	chkabs "$1" "$(awk -v a="$(ga_mag "$2" "$4")" -v b="$(ga_mag "$3" "$4")" \
+		'BEGIN { print (a > 0 && b > 0) ? 20 * log(a / b) / log(10) : 99 }')" "$5" "$6" dB
+}
+az='s/"alpha": \[0\.[^]]*\]/"alpha": [0, 0, 0, 0, 0, 0]/'      # 障害物を剛にする
+if abs_run ga_da ga_diffr_abs 's/x/x/' 's/x/x/' && abs_run ga_da0 ga_diffr_abs 's/x/x/' "$az"; then
+	d="$WORK/ga_da"
+	for _e in "1000 0.8683" "2000 0.7117" "4000 0.5015"; do
+		set -- $_e
+		chk "diffr absorb exact $1 Hz" "$(ga_mag "$d/r.txt" "$1")" \
+		    "$(awk -v a="$(ga_mag "$WORK/ga_da0/r.txt" "$1")" -v r="$2" 'BEGIN { print a * r }')" 0.03
+	done
+	for _r in refa refb lit shadow; do dump "$d/rir_$_r.wav" > "$d/$_r.txt"; done
+	for f in 500 4000; do
+		chk "diffr absorb refl. $f Hz" "$(ga_mag "$d/refb.txt" $f)" "$(ga_mag "$d/refa.txt" $f)" 0.03
+		chk "diffr absorb shadow $f Hz" "$(ga_mag "$d/shadow.txt" $f)" "$(ga_mag "$d/lit.txt" $f)" 0.03
+	done
+else
+	say_ng "diffr absorb exact" " (solver failed)"
+fi
+an='s/^feed = .*/feed = z 51.0 48.267949192 50.0 1.0 0.0 50.0/; s/^point = .* # far/point = z 48.007610604 50.174311485 50.0 # far/'
+if abs_run ga_dan ga_diffr_abs "$an" 's/x/x/' && abs_run ga_dan0 ga_diffr_abs "$an" "$az"; then
+	abs_db "diffr absorb near 250 Hz" "$WORK/ga_dan/r.txt" "$WORK/ga_dan0/r.txt" 250 -3.4 1
+	abs_db "diffr absorb near 500 Hz" "$WORK/ga_dan/r.txt" "$WORK/ga_dan0/r.txt" 500 -4.5 1
+else
+	say_ng "diffr absorb near" " (solver failed)"
+fi
+abs_scr() {   # abs_scr <名前> <ofd の sed 式> <ofdx の sed 式> <500 Hz dB> <1 kHz dB> <許容>
+	if abs_run "ga_das_$1" ga_diffr_abs_screen "$2" "$3" && abs_run "ga_das0_$1" ga_diffr_abs_screen "$2" "$az; $3"; then
+		abs_db "diffr absorb $1 500 Hz" "$WORK/ga_das_$1/r.txt" "$WORK/ga_das0_$1/r.txt" 500 "$4" "$6"
+		abs_db "diffr absorb $1 1 kHz" "$WORK/ga_das_$1/r.txt" "$WORK/ga_das0_$1/r.txt" 1000 "$5" "$6"
+	else
+		say_ng "diffr absorb $1" " (solver failed)"
+	fi
+}
+one='s/^geometry = 1 1 50.0 50.3/geometry = 1 1 50.0 50.6/; /^geometry = 1 1 52.1/d; s/^point = .*/point = z 52.6 50.0 49.0/'
+j1='/"geometry": 2,/d; s/"diffraction_order": 3/"diffraction_order": 2/'
+abs_scr two "$one; s/^feed = .*/feed = z 48.0 50.0 49.0 1.0 0.0 50.0/" "$j1" -1.42 -1.92 0.8
+abs_scr over "$one; s/^feed = .*/feed = z 48.0 50.0 50.1 1.0 0.0 50.0/" "$j1" -1.05 -1.40 1.0
+abs_scr three 's/x/x/' 's/x/x/' -2.19 -2.92 1.0
+abs_scr four 's/0.0 51.2$/0.0 50.0/; s/^point = .*/point = z 53.9 50.0 48.5/' 's/"diffraction_order": 3/"diffraction_order": 4/' -2.29 -2.34 2
+# 相反性 (3 次、音源と受音点を入れ替える)
+if abs_run ga_das_sw ga_diffr_abs_screen "s/^feed = .*/feed = z 53.9 50.0 49.7 1.0 0.0 50.0/; s/^point = .*/point = z 48.5 50.0 48.5/" 's/x/x/'; then
+	rel_l2 "diffr absorb reciprocity" "$WORK/ga_das_three/r.txt" "$WORK/ga_das_sw/r.txt" 0.01
+else
+	say_ng "diffr absorb reciprocity" " (solver failed)"
+fi
+# 吸音 0 の面は、キーを省いた (= false の) 剛な回折とビット一致。吸音のある面でも、
+# 省略・false は同じ剛な回折で、log がそう言う
+kf='s/"diffraction_absorption": true/"diffraction_absorption": false/'
+kn='/"diffraction_absorption"/d; s/"diffraction_between_obstacles": true,/"diffraction_between_obstacles": true/'
+if abs_run ga_das_kf ga_diffr_abs_screen 's/x/x/' "$kf" && abs_run ga_das_kn ga_diffr_abs_screen 's/x/x/' "$kn" &&
+   cmp -s "$WORK/ga_das_kf/rir.wav" "$WORK/ga_das_kn/rir.wav" &&
+   cmp -s "$WORK/ga_das_kf/rir.wav" "$WORK/ga_das0_three/rir.wav" &&
+   ! cmp -s "$WORK/ga_das_kf/rir.wav" "$WORK/ga_das_three/rir.wav" &&
+   grep -q "warning.*computed for rigid faces" "$WORK/ga_das_kn/solver.log" &&
+   grep -q '"diffraction_absorption": false' "$WORK/ga_das_kn/metadata.json" &&
+   grep -q '"diffraction_absorption": true' "$WORK/ga_das_three/metadata.json"; then
+	say_ok "diffr absorb opt-in" " (省略 = false = 吸音 0 の面、ビット一致)"
+else
+	say_ng "diffr absorb opt-in"
+fi
+if abs_run ga_das_nd ga_diffr_abs_screen 's/x/x/' 's/"diffraction": true/"diffraction": false/' &&
+   grep -q "warning: acoustic.ga.diffraction_absorption needs diffraction = true" "$WORK/ga_das_nd/solver.log" &&
+   grep -q '"diffraction_absorption": false' "$WORK/ga_das_nd/metadata.json"; then
+	say_ok "diffr absorb needs diffr" " (回折なしでは効かないと言う)"
+else
+	say_ng "diffr absorb needs diffr"
+fi
+cp "$WORK/ga_das_three/rir.wav" "$WORK/ga_das_three/first.wav"
+if OMP_NUM_THREADS=1 "$GA_SOLVER" "$WORK/ga_das_three" > /dev/null 2>&1 &&
+   cmp -s "$WORK/ga_das_three/first.wav" "$WORK/ga_das_three/rir.wav" &&
+   OMP_NUM_THREADS=4 "$GA_SOLVER" "$WORK/ga_das_three" > /dev/null 2>&1 &&
+   cmp -s "$WORK/ga_das_three/first.wav" "$WORK/ga_das_three/rir.wav"; then
+	say_ok "diffr absorb determinism" " (1 / 4 スレッドがビット一致)"
+else
+	say_ng "diffr absorb determinism"
+fi
+
 echo "--- (Q) non-rectangular room (acoustic.room.fill, both solvers)"
 # 直方体の余りを「室の一部」の障害物で埋めた室。導出は room_rot.ofd
 json_num() {   # json_num <metadata.json> <キー> : 最初に現れる "キー": 数値 ("[" は飛ばす)
@@ -2871,6 +2955,14 @@ if pedestal pd_dobs "$pr" '43 0 0.8 1.9 1.5 1.4 1.2 0.8 0.6' "\"room\": { $pb },
    pedestal pd_dmesh "$pr" '' "$pm" "$pk" && pedestal pd_dnone "$pr" '' "$pm" ', "diffraction": true'; then
 	chk "room edge pedestal count" "$(json_num "$WORK/pd_dmesh/metadata.json" diffraction_room_edges)" 8 0
 	rel_l2 "room edge pedestal GA" "$WORK/pd_dobs/r.txt" "$WORK/pd_dmesh/r.txt" 1e-5
+	# 面の吸音も同じ : 室の面の材質と障害物の材質が、同じ回折になる
+	pa="$pk, \"diffraction_absorption\": true"
+	if pedestal pd_aobs "$pr" '43 0 0.8 1.9 1.5 1.4 1.2 0.8 0.6' "\"room\": { $pb }, \"obstacles\": [ { \"geometry\": 1, \"alpha\": [0.1] } ]" "$pa" &&
+	   pedestal pd_amesh "$pr" '' "$pm" "$pa" && ! cmp -s "$WORK/pd_amesh/r.txt" "$WORK/pd_dmesh/r.txt"; then
+		rel_l2 "room edge pedestal absorb" "$WORK/pd_aobs/r.txt" "$WORK/pd_amesh/r.txt" 1e-5
+	else
+		say_ng "room edge pedestal absorb" " (solver failed / 吸音が効かない)"
+	fi
 	if grep -q "4 inner corner(s) of the room mesh" "$WORK/pd_dmesh/solver.log" && cmp -s "$WORK/pd_dnone/r.txt" "$WORK/pd_mesh/r.txt"; then
 		say_ok "room edge pedestal log" " (対象外の凹んだ角を数える。キー無しは回折なしと同じ)"
 	else
