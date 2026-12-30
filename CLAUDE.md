@@ -365,8 +365,9 @@ mkdir -p /tmp/ga-hall && cp data/sample/hall.ofd data/sample/hall.ofdx /tmp/ga-h
    `nb` の辺も入れ替える (忘れると平均が欠け、曲がった壁の反射が位置によって
    ±15 % 揺れる)。像の重複除去 (`img_seen`) は「遮られた並び」と「見えた並び」を
    分ける (遮られた並びが先に来たときに、実在する像を落とさないため — 埋め草の
-   L 字の室でも起きた)。凸な室では壁による遮蔽の判定を省く (`is_convex`)。像の
-   候補が 5000 万を超えたら `image_order` を下げ、log と metadata に書く。番人は (R)。
+   L 字の室でも起きた)。壁による遮蔽は、内側へ張り出した面だけの木で
+   調べる (`make_blockers` — 室を外から囲むだけの面は遮りえない。凸な室では
+   判定ごと省く)。像の候補が 5000 万を超えたら `image_order` を下げ、log と metadata に書く。番人は (R)。
 15b. **室のメッシュの稜線の回折は `acoustic.ga.diffraction_room_edges`** (既定
    false — ビット一致。false のときは回折したと書かない)。対象は室の側の角が
    180 度を超える辺だけ (`ga_mesh_ridges`)。凹んだ角のうち 180 度 / 整数でない

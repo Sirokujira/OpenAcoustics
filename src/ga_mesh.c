@@ -111,11 +111,13 @@ static void split_at(int *ord, const double *cen, int ax, int s, int c, int k)
 	}
 }
 
-/* 節を行きがけ順に並べる : 左の子は次の節、右の子は right。戻り値は節の番号 */
-static int tree_build(ga_mesh_t *m, const double *cen, int s, int c)
+/* 節を行きがけ順に並べる : 左の子は次の節、右の子は right。戻り値は節の番号。
+ * ord[s .. s+c-1] の三角形を並べ替えて node に木を作る (*nn = 節の数) */
+static int tree_build(const ga_mesh_t *m, int *ord, ga_mnode_t *node, int *nn,
+                      const double *cen, int s, int c)
 {
-	const int id = m->nnode++;
-	ga_mnode_t *n = &m->node[id];
+	const int id = (*nn)++;
+	ga_mnode_t *n = &node[id];
 	double clo[3], chi[3];
 	int i, j, k, ax = 0;
 	for (k = 0; k < 3; k++) {
@@ -123,7 +125,7 @@ static int tree_build(ga_mesh_t *m, const double *cen, int s, int c)
 		n->hi[k] = chi[k] = -1e300;
 	}
 	for (i = s; i < s + c; i++) {
-		const int t = m->ord[i];
+		const int t = ord[i];
 		for (k = 0; k < 3; k++) {
 			for (j = 0; j < 3; j++) {
 				const double x = vert(m, t, j)[k];
@@ -145,11 +147,11 @@ static int tree_build(ga_mesh_t *m, const double *cen, int s, int c)
 	n->axis = ax;
 	if (c > GA_MESH_LEAF) {
 		int r;
-		split_at(m->ord, cen, ax, s, c, c / 2);
-		tree_build(m, cen, s, c / 2);
-		r = tree_build(m, cen, s + c / 2, c - c / 2);
-		m->node[id].right = r;
-		m->node[id].count = 0;
+		split_at(ord, cen, ax, s, c, c / 2);
+		tree_build(m, ord, node, nn, cen, s, c / 2);
+		r = tree_build(m, ord, node, nn, cen, s + c / 2, c - c / 2);
+		node[id].right = r;
+		node[id].count = 0;
 	}
 	return id;
 }
@@ -230,19 +232,21 @@ int ga_mesh_hit(const ga_mesh_t *m, const double p[3], const double d[3],
 
 /* 線分 a -> b が途中で室の外へ出るか。端が面の上にある (反射点・稜線の点) とき、
  * その面は数えない : 両端とも面から 2 GA_MESH_PLANE より離れている面だけを見る
- * (反射点は組の平面の上にあり、三角形そのものとは GA_MESH_PLANE までずれうる) */
+ * (反射点は組の平面の上にあり、三角形そのものとは GA_MESH_PLANE までずれうる)。
+ * 室の外側を囲むだけの面は遮りえないので、内側へ張り出した面だけの木 (bnode) を
+ * たどる (make_blockers)。回折の計算時間の大半がここ */
 int ga_mesh_blocks(const ga_mesh_t *m, const double a[3], const double b[3])
 {
 	const double eps = 2.0 * GA_MESH_PLANE;
 	double d[3], inv[3];
 	int st[GA_MESH_STACK], sp = 0, i, k;
-	if (m->convex) return 0;
+	if (m->nblock == 0) return 0;
 	for (k = 0; k < 3; k++) d[k] = b[k] - a[k];
 	inv_dir(d, inv);
 	st[sp++] = 0;
 	while (sp > 0) {
 		const int id = st[--sp];
-		const ga_mnode_t *n = &m->node[id];
+		const ga_mnode_t *n = &m->bnode[id];
 		if (!box_hit(n, a, inv, 0.0, 1.0)) continue;
 		if (n->right >= 0) {
 			st[sp++] = n->right;
@@ -250,10 +254,10 @@ int ga_mesh_blocks(const ga_mesh_t *m, const double a[3], const double b[3])
 			continue;
 		}
 		for (i = n->start; i < n->start + n->count; i++) {
-			const int q = m->ord[i];
+			const int q = m->bord[i];
 			const double *nq = m->n + 3 * (size_t)q, *w = vert(m, q, 0);
 			double x, u, v, det;
-			/* 面からの距離だけで、ほとんどの三角形が落ちる (凸な室ではすべて) */
+			/* 面からの距離だけで、多くの三角形が落ちる */
 			if (nq[0] * (a[0] - w[0]) + nq[1] * (a[1] - w[1]) + nq[2] * (a[2] - w[2]) <= eps ||
 			    nq[0] * (b[0] - w[0]) + nq[1] * (b[1] - w[1]) + nq[2] * (b[2] - w[2]) >= -eps)
 				continue;
@@ -277,35 +281,59 @@ static int thin(const ga_mesh_t *m, int t)
 	return m->area[t] < GA_MESH_AMIN || 2.0 * m->area[t] < GA_MESH_THIN * sqrt(l2);
 }
 
-/* 室が凸か : どの面から見ても、すべての頂点が室の側にある (GA_MESH_PLANE までのずれは
- * 許す)。凸なら室の中の 2 点を結ぶ線分は室の外へ出ないので、ga_mesh_blocks は何も
- * 調べずに済む (反射点のずれを足しても、そこで許す 2 GA_MESH_PLANE に収まる) */
-static int is_convex(const ga_mesh_t *m)
+/* 三角形 t の平面より外に、室の頂点があるか (GA_MESH_PLANE までのずれは許す)。無ければ
+ * 室全体がこの面の内側にあるので、室の中の 2 点を結ぶ線分がこの面から出ることはない
+ * (反射点のずれを足しても、ga_mesh_blocks が許す 2 GA_MESH_PLANE に収まる) */
+static int juts_in(const ga_mesh_t *m, int t)
 {
-	int st[GA_MESH_STACK], sp, t, i, k;
-	for (t = 0; t < m->nt; t++) {
-		const double *n = m->n + 3 * (size_t)t, *w = vert(m, t, 0);
-		if (thin(m, t)) continue;
-		sp = 0;
-		st[sp++] = 0;
-		while (sp > 0) {
-			const int id = st[--sp];
-			const ga_mnode_t *q = &m->node[id];
-			double h = 0.0;                        /* 節の箱の、面から最も外の隅 */
-			for (k = 0; k < 3; k++) h += n[k] * (((n[k] > 0.0) ? q->lo[k] : q->hi[k]) - w[k]);
-			if (h >= -GA_MESH_PLANE) continue;
-			if (q->right >= 0) {
-				st[sp++] = q->right;
-				st[sp++] = id + 1;
-				continue;
-			}
-			for (i = 3 * q->start; i < 3 * (q->start + q->count); i++) {
-				const double *v = vert(m, m->ord[i / 3], i % 3);
-				if (n[0] * (v[0] - w[0]) + n[1] * (v[1] - w[1]) + n[2] * (v[2] - w[2])
-				    < -GA_MESH_PLANE) return 0;
-			}
+	const double *n = m->n + 3 * (size_t)t, *w = vert(m, t, 0);
+	int st[GA_MESH_STACK], sp = 0, i, k;
+	st[sp++] = 0;
+	while (sp > 0) {
+		const int id = st[--sp];
+		const ga_mnode_t *q = &m->node[id];
+		double h = 0.0;                        /* 節の箱の、面から最も外の隅 */
+		for (k = 0; k < 3; k++) h += n[k] * (((n[k] > 0.0) ? q->lo[k] : q->hi[k]) - w[k]);
+		if (h >= -GA_MESH_PLANE) continue;
+		if (q->right >= 0) {
+			st[sp++] = q->right;
+			st[sp++] = id + 1;
+			continue;
+		}
+		for (i = 3 * q->start; i < 3 * (q->start + q->count); i++) {
+			const double *v = vert(m, m->ord[i / 3], i % 3);
+			if (n[0] * (v[0] - w[0]) + n[1] * (v[1] - w[1]) + n[2] * (v[2] - w[2])
+			    < -GA_MESH_PLANE) return 1;
 		}
 	}
+	return 0;
+}
+
+/* 室の中の線分を遮りうる三角形 (juts_in) だけを集めて、ga_mesh_blocks の木を作る。
+ * 細い三角形は法線を信用できないので、遮りうる側に入れておく。ただし、ほかの面が
+ * すべて外側なら室は凸で、遮る面は無い (nblock = 0) */
+static int make_blockers(ga_t *g, const double *cen)
+{
+	ga_mesh_t *m = g->mesh;
+	const int na = m->nord;
+	int i, nn = 0, nin = 0;
+	m->nblock = 0;
+	m->bord = (int *)malloc((size_t)na * sizeof(int));
+	if (!m->bord) goto oom;
+	for (i = 0; i < na; i++) {
+		const int t = m->ord[i], th = thin(m, t);
+		if (!th && !juts_in(m, t)) continue;
+		if (!th) nin++;
+		m->bord[m->nblock++] = t;
+	}
+	if (nin == 0) m->nblock = 0;
+	if (m->nblock == 0) return 0;
+	m->bnode = (ga_mnode_t *)malloc(2 * (size_t)m->nblock * sizeof(ga_mnode_t));
+	if (!m->bnode) goto oom;
+	tree_build(m, m->bord, m->bnode, &nn, cen, 0, m->nblock);
+	return 0;
+oom:
+	ga_err(g, "out of memory (room mesh, %d triangles)", m->nt);
 	return 1;
 }
 
@@ -1134,10 +1162,11 @@ int ga_mesh_prepare(ga_t *g)
 		ga_err(g, ".ofdx acoustic.room.mesh has no volume (all triangles are degenerate)");
 		goto done;
 	}
-	tree_build(m, cen, 0, i);
+	m->nord = i;
+	tree_build(m, m->ord, m->node, &m->nnode, cen, 0, i);
 	qsort(so, nt, sizeof(mord_t), ord_cmp);
 	if (orient(g, uf, nb, so, &ncomp, &nspace) || check_sides(g, nb) || check_range(g)) goto done;
-	m->convex = is_convex(m);
+	if (make_blockers(g, cen)) goto done;
 
 	/* 容積 : 閉じた面の発散定理 V = -(1/3) sum A (x . n) (n は室の側)。原点は中央 */
 	m->vol = m->stot = 0.0;
@@ -1204,6 +1233,8 @@ void ga_mesh_free(ga_t *g)
 	free(m->vn);
 	free(m->ord);
 	free(m->node);
+	free(m->bord);
+	free(m->bnode);
 	free(m->grp);
 	free(m->gstart);
 	free(m->gtri);
