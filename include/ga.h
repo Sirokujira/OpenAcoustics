@@ -171,7 +171,10 @@ typedef struct ga_mesh {
 	int        *ord;              /* 木の葉に入る三角形の並び */
 	ga_mnode_t *node;
 	int         nnode;
-	int         convex;           /* 室が凸 (室の中の線分は壁に遮られない) */
+	int         nord;             /* ord の数 (面積 0 の三角形を除く) */
+	int        *bord;             /* 室の中の線分を遮りうる三角形 (内側へ張り出した面) の並び */
+	ga_mnode_t *bnode;            /* その木 */
+	int         nblock;           /* その数 (0 = 凸な室。壁は何も遮らない) */
 	int         ngrp;             /* 平らな反射面 (同じ平面でつながる三角形の組) の数 */
 	int        *grp;              /* 三角形 -> 組 (-1 = smooth / 面積 0) */
 	int        *gstart, *gtri;    /* 組 k の三角形 = gtri[gstart[k] .. gstart[k+1]-1] */
